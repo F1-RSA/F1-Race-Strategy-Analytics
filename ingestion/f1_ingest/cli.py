@@ -15,7 +15,7 @@ from f1_ingest.http import HttpError
 from f1_ingest.jolpica import JolpicaClient, PaginationError
 from f1_ingest.jolpica_load import SeasonResult, run_season
 from f1_ingest.openf1 import OpenF1Client, Record
-from f1_ingest.pipeline import RunResult, not_ready_reason, run
+from f1_ingest.pipeline import PostgresStore, RunResult, SessionStore, not_ready_reason, run
 from f1_ingest.sinks.postgres import connect
 from f1_ingest.transform import run_transform
 
@@ -119,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.source == "jolpica":
             return _run_jolpica(args, settings, conn)
-        code = _run_openf1(args, settings, conn)
+        code = _run_openf1(args, settings, PostgresStore(conn))
         if args.transform:
             # Also after a partly failed load: the view shows whatever is loaded.
             try:
@@ -134,7 +134,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         conn.close()
 
 
-def _run_openf1(args: argparse.Namespace, settings: Settings, conn: psycopg.Connection) -> int:
+
+
+def _run_openf1(args: argparse.Namespace, settings: Settings, store: SessionStore) -> int:
     with OpenF1Client.from_settings(settings) as client:
         try:
             sessions = _list_sessions(client, args.season, args.session_key)
@@ -153,7 +155,7 @@ def _run_openf1(args: argparse.Namespace, settings: Settings, conn: psycopg.Conn
         result = run(
             sessions,
             client=client,
-            conn=conn,
+            store=store,
             mode=args.mode,
             # An explicit key is loaded whatever its type: the user named it.
             session_types=None
