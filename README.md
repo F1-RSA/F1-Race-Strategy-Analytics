@@ -56,7 +56,7 @@ Every row comes from an entry in [docs/decisions.md](docs/decisions.md).
 | "laps + stints → compound" became the view `core.laps_enriched`: each lap gets the earliest stint that covers it; grain and coverage checks run after every load | A plain join returns pit-stop laps twice; a view is always consistent and needs nothing to schedule | M6 |
 | Kestra is concrete: flow `f1_weekly_ingestion` (OpenF1, Jolpica, transform), loaded from `flows/` at startup, Monday 06:00 UTC, retries, one run at a time, inputs for backfill | Visible runs, retries and a queue instead of cron; backfill is a manual run with a season | M7 |
 | Kestra has its own metadata database (`kestra_db`) and starts one-shot containers from `f1-ingestion:local` on the compose network `f1_network` through the Docker socket | Orchestration state is separate from the data; the containers must reach `db` by name | M1, M7 |
-| `--target cloud` exists but stops with "not implemented yet" | The cloud sink belongs to the final milestone | M4 |
+| `--target cloud` was only a placeholder | The cloud sink belongs to the final milestone; it is implemented in F2, see [Cloud ingestion](#cloud-ingestion) | M4, F2 |
 | GitHub Actions workflow runs ruff, the offline tests and the integration tests against a PostgreSQL service | Every push is checked the same way as on a laptop | M8 |
 
 Unchanged from v0.1: Cloud Storage as the data lake, BigQuery with dbt for the curated tables, Terraform and the analytics layer. None of them exists in the repository yet.
@@ -104,17 +104,19 @@ F1-Race-Strategy-Analytics/
 │   ├── Dockerfile              # Image with the package installed; stays idle for docker compose exec
 │   ├── pyproject.toml          # Package, pinned dependencies, ruff and pytest config
 │   ├── f1_ingest/
-│   │   ├── cli.py              # Command line: source, season / session-key, mode, target
+│   │   ├── cli.py              # Command line: source, season / session-key, mode, target (local or cloud)
 │   │   ├── config.py           # Settings from environment variables
 │   │   ├── http.py             # Token bucket rate limiter, retry with backoff
 │   │   ├── jolpica.py          # Jolpica client: season schedule and results, pagination
 │   │   ├── jolpica_load.py     # Jolpica load: schedule, completed rounds, one row per result
 │   │   ├── openf1.py           # OpenF1 client: session listing, drivers, laps, stints, pit
-│   │   ├── pipeline.py         # Session selection (incremental, unfinished) and per-session load
+│   │   ├── pipeline.py         # Session selection (incremental, unfinished), SessionStore (one per target)
 │   │   ├── transform.py        # Builds core.laps_enriched, grain and coverage checks
 │   │   ├── sql/                # SQL of the transformation (installed with the package)
 │   │   ├── state.py            # meta.load_log: attempts and the "loaded" rule
-│   │   └── sinks/postgres.py   # Upsert into raw.* on the natural keys
+│   │   └── sinks/
+│   │       ├── postgres.py     # Upsert into raw.* on the natural keys
+│   │       └── gcs.py          # NDJSON objects per session and endpoint, marker, bucket watermark
 │   └── tests/                  # Offline tests, plus `integration` tests that need the compose db
 ├── docs/
 │   ├── data_model.md                 # Schemas, keys, the load log and core.laps_enriched
@@ -132,7 +134,7 @@ F1-Race-Strategy-Analytics/
 └── img/                        # Logo and banner used in the README
 ```
 
-`transformation/dbt/` and the cloud sink do not exist yet; they belong to the final milestone (see backlog).
+`transformation/dbt/` does not exist yet; it belongs to the final milestone (see backlog).
 
 ---
 
@@ -247,9 +249,9 @@ Expected: the log ends with `1 loaded, 0 already loaded, 0 not ready, 0 failed` 
 | `--meeting-limit N` | With `--season`: only the first N finished race weekends of the season. The same command twice changes nothing; a larger N adds the new weekends |
 | `--session-type TYPE` | With `--season`, repeatable. Default `Race`, which in OpenF1 includes the Sprint |
 | `--transform` | After loading OpenF1 data, build `core.laps_enriched` and run its checks, see [below](#transform-lap-stint-join-and-checks) |
-| `--target local` (default) / `cloud` | `cloud` stops with "not implemented yet (final milestone)" |
+| `--target local` (default) / `cloud` | `cloud` writes NDJSON objects to the GCS bucket and needs no database, see [Cloud ingestion](#cloud-ingestion). Not combinable with `--transform` (dbt transforms in the cloud) or `--source jolpica` |
 
-`python -m f1_ingest.cli --help` lists the same options. Exit code: `0` all sessions ok, `1` at least one session failed (the others are still tried), `2` invalid use, bad configuration or database not reachable.
+`python -m f1_ingest.cli --help` lists the same options. Exit code: `0` all sessions ok, `1` at least one session failed (the others are still tried), `2` invalid use, bad configuration (for the cloud: missing `GCS_BUCKET_NAME`, missing or rejected credentials) or database not reachable.
 
 Verify the result in PostgreSQL:
 
@@ -533,15 +535,89 @@ terraform destroy
 
 #### Credentials for the pipeline
 
-Terraform creates no service account key, because a key in the state file would be stored in plain text. How the ingestion and dbt get credentials for this service account is part of the cloud ingestion (F2). Whatever the method, a key file never goes into the repository; `.gitignore` excludes `*-key.json`, `*credentials*.json` and `service-account*.json`, and the state files.
+Terraform creates no service account key, because a key in the state file would be stored in plain text. How the pipeline gets them is described in [Cloud ingestion](#cloud-ingestion). Whatever the method, a key file never goes into the repository; `.gitignore` excludes `*-key.json`, `*credentials*.json` and `service-account*.json`, and the state files.
 
-### Cloud ingestion (Final milestone, not implemented yet)
+### Cloud ingestion
 
-> `--target cloud` currently stops with "not implemented yet (final milestone)". The command below shows the intended use and does not work today.
+`--target cloud` loads OpenF1 sessions straight from the API response into the raw-zone bucket (API, memory, GCS): no PostgreSQL, no local file. It is the data lake that the BigQuery external tables (F3) read.
+
+**Prerequisites:** [Terraform applied](#apply) (bucket and service account exist), `gcloud` logged in as a person who may create keys for the service account (Owner, or `roles/iam.serviceAccountKeyAdmin`), Docker for the container variant.
+
+#### Credentials
+
+The pipeline runs as the service account `f1-pipeline` with a key file that lives **outside** the repository. Create it once (the key is shown nowhere and not stored by Terraform):
 
 ```bash
-docker compose run ingestion python -m f1_ingest.cli --season 2024 --target cloud
+mkdir -p ~/.config/f1-rsa && chmod 700 ~/.config/f1-rsa
+gcloud iam service-accounts keys create ~/.config/f1-rsa/f1-pipeline-key.json \
+  --iam-account "$(terraform -chdir=terraform output -raw service_account_email)"
+chmod 600 ~/.config/f1-rsa/f1-pipeline-key.json
 ```
+
+If key creation is refused, the organisation policy `iam.disableServiceAccountKeyCreation` is probably active; use a project outside that organisation or ask for an exception.
+
+Then set these in `.env` (the file is ignored by git):
+
+```bash
+GCP_PROJECT_ID=<your-project-id>
+GCS_BUCKET_NAME=<project-id>-f1-raw        # terraform output -raw bucket_name
+GCP_KEY_FILE=/home/you/.config/f1-rsa/f1-pipeline-key.json   # absolute host path
+```
+
+How the key reaches the code: the Google client reads `GOOGLE_APPLICATION_CREDENTIALS`. In the container that variable is fixed to `/run/secrets/gcp-key.json` by `docker-compose.yml`, and the key file is mounted read-only for one run (`-v`). `GCP_KEY_FILE` is a host path and is only used for that mount. Nothing is baked into the image, nothing is in a flow file, and the CLI never logs the key.
+
+Why a key file, and what it does not protect: see [decisions.md](docs/decisions.md) (F2). In short, the key works until it is deleted, so keep it out of every repository and chat and delete it when you are done: `gcloud iam service-accounts keys list --iam-account <email>` and `keys delete <KEY_ID>`.
+
+#### Load one race weekend
+
+```bash
+set -a; . ./.env; set +a      # GCS_BUCKET_NAME and GCP_KEY_FILE for the commands below
+docker compose run --rm --no-deps \
+  -v "$GCP_KEY_FILE:/run/secrets/gcp-key.json:ro" \
+  ingestion python -m f1_ingest.cli --season 2024 --meeting-limit 1 --target cloud
+```
+
+`--no-deps` keeps Docker from starting PostgreSQL: the cloud target does not need it. Without Docker, in a virtual environment with the package installed: `GOOGLE_APPLICATION_CREDENTIALS="$GCP_KEY_FILE" python -m f1_ingest.cli --season 2024 --meeting-limit 1 --target cloud`.
+
+Expected: `1 loaded, 0 already loaded, 0 not ready, 0 failed` and exit code 0. All options of the [CLI table](#load-data-with-the-ingestion-cli) apply except `--transform` and `--source jolpica`.
+
+#### Verify
+
+```bash
+# Objects of the weekend: five data objects and the marker
+gcloud storage ls -r "gs://$GCS_BUCKET_NAME/**"
+
+# Lines per object = records per endpoint (session 9472: 1, 20, 1129, 63, 43)
+for e in sessions drivers laps stints pit; do
+  printf '%s ' "$e"
+  gcloud storage cat "gs://$GCS_BUCKET_NAME/raw/source=openf1/endpoint=$e/season=2024/session_key=9472/data.json" | wc -l
+done
+
+# Every line is valid JSON
+gcloud storage cat "gs://$GCS_BUCKET_NAME/raw/source=openf1/endpoint=laps/season=2024/session_key=9472/data.json" \
+  | python3 -c "import sys, json; print(sum(1 for line in sys.stdin if json.loads(line)), 'valid lines')"
+
+# The marker: when, which run, how many records per endpoint
+gcloud storage cat "gs://$GCS_BUCKET_NAME/markers/source=openf1/season=2024/session_key=9472.json"
+```
+
+#### Layout
+
+```
+raw/source=openf1/endpoint=<endpoint>/season=<year>/session_key=<key>/data.json   # NDJSON, one API record per line
+markers/source=openf1/season=<year>/session_key=<key>.json                        # written last: the session is complete
+```
+
+The `raw/` paths are Hive partitions for BigQuery (F3: one external table per endpoint over `raw/source=openf1/endpoint=<endpoint>/`). The markers are outside `raw/`, so a table over `raw/` can never read them as data.
+
+> **For F3 (not tested yet, from the BigQuery documentation):** Hive partition keys and columns inside the files must not overlap. The OpenF1 records contain `session_key`, which is also a path key. The table definition has to take this into account (for example an explicit schema without that column plus `ignore_unknown_values`); the choice is made in F3.
+
+#### Incremental, full and after a failure
+
+- **Incremental (default):** the sessions OpenF1 lists, minus the sessions that have a marker. The markers of a season are found with one listing of `markers/source=openf1/season=<year>/`. A second identical command loads nothing and changes no object.
+- **`--mode full`:** rewrites every selected session (the same objects, the marker last). Use it to pick up corrections by OpenF1.
+- **After a failure or a killed run:** a session without a marker counts as not loaded. Its objects of the failed attempt are overwritten when the next run loads it, so just run the same command again. If the rerun returns fewer records, the objects are replaced, so no stale lines remain.
+- One run at a time: two runs that load the same session at once overwrite each other's objects (the result is still complete, but both do the work).
 
 ---
 
@@ -560,7 +636,7 @@ Every run starts three one-shot containers from the ingestion image (`f1-ingesti
 | `season` | 2024 | Season to load (ignored if `session_key` is set) |
 | `session_key` | empty | Load only this OpenF1 session |
 | `mode` | `incremental` | `incremental` skips what is loaded, `full` reloads and overwrites |
-| `target` | `local` | Only `local` exists until the cloud milestone |
+| `target` | `local` | Only `local` until the cloud flow (F6); the CLI itself supports `cloud` already |
 | `meeting_limit` | empty | Only the first N race weekends (small test runs, backfill) |
 | `include_jolpica` | on | Also load the Jolpica race results |
 
@@ -743,7 +819,7 @@ The details and the reasons are in the "Known limits" of each entry in [docs/dec
 - Flows are read at startup, so an edit needs `docker compose restart kestra`. The Kestra 2.x syntax differs from many online examples (see Troubleshooting). At startup Kestra logs that it "auto-installed" the `plugin-docker` artifact; the image already contains the plugin and the flow ran with that one, but we did not explain the message. Python logs go to stderr, so Kestra shows the CLI's INFO lines with level ERROR. Kestra also lists its own `tutorial` example flows.
 
 **Environment and scope**
-- Not part of the midterm: the cloud target (`--target cloud` stops with "not implemented yet"), Terraform, the Cloud Storage and BigQuery layers, dbt and the marts `fct_*` and `dim_*` of the target data model.
+- Not part of the midterm: the cloud target, Terraform, the Cloud Storage and BigQuery layers, dbt and the marts `fct_*` and `dim_*` of the target data model.
 - `db/init/` runs only on an empty volume and there is no migration tool: a schema change needs `docker compose down -v` (which deletes the data).
 - The containers have fixed names, so only one copy of the stack runs per host.
 - The integration tests need a PostgreSQL server (the compose database locally, a service in CI).

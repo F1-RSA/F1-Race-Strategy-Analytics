@@ -145,3 +145,16 @@ only reads `source = 'openf1'` rows with a `session_key`, so the two sources do 
 other. Queries over the whole table that group by `session_key` must filter on `source`.
 The cleaner design, nullable `season` and `round` columns, changes this table and is left for
 a later milestone.
+
+## Cloud raw zone (GCS)
+
+The cloud target has no tables; its raw zone is a set of objects in the bucket `<project_id>-f1-raw`.
+The grain is the same as in `raw.*`: one line is one API record, unchanged.
+
+| Object | Grain | Content |
+|--------|-------|---------|
+| `raw/source=openf1/endpoint=<endpoint>/season=<year>/session_key=<key>/data.json` | one object per endpoint and session | NDJSON, one API record per line; an endpoint without records is an empty object |
+| `markers/source=openf1/season=<year>/session_key=<key>.json` | one object per loaded session | `session_key`, `season`, `run_id`, `written_at`, `counts` per endpoint; written after the five data objects |
+
+`season`, `session_key` (and `source`, `endpoint`) are Hive partition keys in the path. A session is
+loaded when its marker exists; the marker plays the role of the `success` rows in `meta.load_log`.
