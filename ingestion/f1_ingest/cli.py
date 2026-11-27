@@ -16,6 +16,7 @@ from f1_ingest.jolpica import JolpicaClient, PaginationError
 from f1_ingest.jolpica_load import SeasonResult, run_season
 from f1_ingest.openf1 import OpenF1Client, Record
 from f1_ingest.pipeline import PostgresStore, RunResult, SessionStore, not_ready_reason, run
+from f1_ingest.sinks.gcs import GcsObjectStore, GcsSink
 from f1_ingest.sinks.postgres import connect
 from f1_ingest.transform import run_transform
 
@@ -30,8 +31,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m f1_ingest.cli",
         description="Load OpenF1 sessions (sessions, drivers, laps, stints, pit) or Jolpica "
-        "races and results into raw.*. Database and API settings come from environment "
-        "variables (see .env.example).",
+        "races and results into raw.* (local) or as NDJSON objects into the GCS raw zone "
+        "(cloud). Database, bucket and API settings come from environment variables "
+        "(see .env.example).",
         epilog="Exit code: 0 all ok, 1 at least one session or round failed, 2 invalid use.",
     )
     parser.add_argument(
@@ -61,7 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--target",
         choices=["local", "cloud"],
         default="local",
-        help="local = PostgreSQL (default); cloud is not implemented yet",
+        help="local = PostgreSQL (default); cloud = GCS bucket, needs no database "
+        "(GCS_BUCKET_NAME and GOOGLE_APPLICATION_CREDENTIALS)",
     )
     parser.add_argument(
         "--session-type",
@@ -93,18 +96,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--source jolpica needs --season and takes no --session-type/--meeting-limit")
     if args.source == "jolpica" and args.transform:
         parser.error("--transform works on the OpenF1 tables; use --source openf1")
+    if args.target == "cloud" and args.transform:
+        parser.error("--transform builds a PostgreSQL table; with --target cloud dbt transforms")
+    if args.target == "cloud" and args.source == "jolpica":
+        parser.error("--source jolpica is not available with --target cloud")
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
 
-    if args.target == "cloud":
-        logger.error("--target cloud is not implemented yet (final milestone)")
-        return EXIT_USAGE
     try:
         settings = Settings.from_env()
     except ValueError as exc:
         logger.error("invalid configuration: %s", exc)
         return EXIT_USAGE
+    if args.target == "cloud":
+        # Before any connection: the cloud path must work without PostgreSQL.
+        return _run_cloud(args, settings)
 
     try:
         conn = connect(settings)
@@ -134,6 +141,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         conn.close()
 
 
+def _run_cloud(args: argparse.Namespace, settings: Settings) -> int:
+    # Imported here: the library is only needed for the cloud target.
+    from google.api_core.exceptions import Forbidden, NotFound, Unauthorized
+    from google.auth.exceptions import GoogleAuthError
+
+    if not settings.gcs_bucket_name:
+        logger.error("GCS_BUCKET_NAME is not set (terraform output -raw bucket_name)")
+        return EXIT_USAGE
+    try:
+        store = GcsObjectStore(settings.gcs_bucket_name, settings.gcp_project_id or None)
+    except GoogleAuthError as exc:
+        logger.error(
+            "no usable Google credentials: set GOOGLE_APPLICATION_CREDENTIALS to a service "
+            "account key file (%s)",
+            exc,
+        )
+        return EXIT_USAGE
+    try:
+        return _run_openf1(args, settings, GcsSink(store))
+    except (Forbidden, Unauthorized, NotFound, GoogleAuthError) as exc:
+        # Raised by the first bucket access (the marker listing), before any session is loaded.
+        logger.error(
+            "cannot use bucket %s: check GCS_BUCKET_NAME and the key's rights (%s)",
+            settings.gcs_bucket_name,
+            exc,
+        )
+        return EXIT_USAGE
 
 
 def _run_openf1(args: argparse.Namespace, settings: Settings, store: SessionStore) -> int:

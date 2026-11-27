@@ -3,6 +3,9 @@ import logging
 import httpx
 import psycopg
 import pytest
+from google.api_core.exceptions import Forbidden
+from google.auth.exceptions import DefaultCredentialsError
+from test_gcs_sink import FakeObjectStore
 from test_jolpica import FakeJolpica
 from test_openf1 import FakeOpenF1
 from test_pipeline import RACE, counts
@@ -52,15 +55,104 @@ def test_invalid_arguments_exit_with_2(argv: list[str]) -> None:
     assert info.value.code == 2
 
 
-def test_cloud_target_is_refused_before_any_connection(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    def forbidden(settings: Settings) -> None:
-        raise AssertionError("must not connect")
+@pytest.fixture
+def cloud(monkeypatch: pytest.MonkeyPatch):
+    """Runs the cloud target against a fake API and an in-memory bucket, with no Postgres at all.
+
+    `connect` and `psycopg.connect` fail the test if they are called.
+    """
+    store = FakeObjectStore()
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the cloud target must not connect to postgres")
 
     monkeypatch.setattr(cli, "connect", forbidden)
+    monkeypatch.setattr(psycopg, "connect", forbidden)
+    for name in ("HOST", "PORT", "USER", "PASSWORD", "DB"):
+        monkeypatch.delenv(f"POSTGRES_{name}", raising=False)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "test-bucket")
+    monkeypatch.setattr(cli, "GcsObjectStore", lambda bucket, project: store)
+
+    def install(api: FakeOpenF1) -> FakeObjectStore:
+        monkeypatch.setattr(
+            cli.OpenF1Client, "from_settings", lambda settings: api.client(max_retries=2)
+        )
+        return store
+
+    return install
+
+
+def sessions_ok() -> dict[str, list[httpx.Response | Exception]]:
+    # A fresh dict per call: the fake API pops the responses it has served.
+    return {"sessions": [httpx.Response(200, json=[RACE])]}
+
+
+def test_cloud_target_loads_without_a_database(cloud) -> None:
+    store = cloud(FakeOpenF1(sessions_ok()))
+    assert cli.main(["--season", "2024", "--target", "cloud"]) == 0
+    assert "markers/source=openf1/season=2024/session_key=9472.json" in store.objects
+
+
+def test_cloud_rerun_loads_nothing_new(cloud) -> None:
+    store = cloud(FakeOpenF1(sessions_ok()))
+    cli.main(["--season", "2024", "--target", "cloud"])
+    store.puts.clear()
+    cloud(FakeOpenF1(sessions_ok()))
+    assert cli.main(["--season", "2024", "--target", "cloud"]) == 0
+    assert store.puts == []
+
+
+def test_cloud_failed_session_exits_with_1(cloud) -> None:
+    store = cloud(FakeOpenF1({**sessions_ok(), "laps": [httpx.Response(503)] * 3}))
+    assert cli.main(["--season", "2024", "--target", "cloud"]) == 1
+    assert not any(name.startswith("markers/") for name in store.objects)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--season", "2024", "--target", "cloud", "--transform"],
+        ["--source", "jolpica", "--season", "2024", "--target", "cloud"],
+    ],
+)
+def test_unsupported_cloud_combinations_exit_with_2(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as info:
+        cli.main(argv)
+    assert info.value.code == 2
+
+
+def test_cloud_without_bucket_name_exits_with_2(
+    cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cloud(FakeOpenF1(sessions_ok()))
+    monkeypatch.setenv("GCS_BUCKET_NAME", "")
     assert cli.main(["--season", "2024", "--target", "cloud"]) == 2
-    assert "not implemented yet (final milestone)" in caplog.text
+    assert "GCS_BUCKET_NAME" in caplog.text
+
+
+def test_cloud_without_credentials_exits_with_2(
+    cloud, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    cloud(FakeOpenF1(sessions_ok()))
+
+    def no_credentials(bucket: str, project: str | None) -> None:
+        raise DefaultCredentialsError("could not be found")
+
+    monkeypatch.setattr(cli, "GcsObjectStore", no_credentials)
+    assert cli.main(["--season", "2024", "--target", "cloud"]) == 2
+    assert "GOOGLE_APPLICATION_CREDENTIALS" in caplog.text
+
+
+def test_cloud_bucket_without_access_exits_with_2(cloud, caplog: pytest.LogCaptureFixture) -> None:
+    store = cloud(FakeOpenF1(sessions_ok()))
+
+    def denied(prefix: str) -> list[str]:
+        raise Forbidden("no access")
+
+    store.list_names = denied  # type: ignore[method-assign]
+    assert cli.main(["--season", "2024", "--target", "cloud"]) == 2
+    assert "GCS_BUCKET_NAME" in caplog.text
+    assert store.objects == {}
 
 
 def test_unreachable_database_exits_with_2(
