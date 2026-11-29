@@ -33,6 +33,10 @@ class Settings:
     postgres_user: str = "f1"
     postgres_password: str = ""
     postgres_db: str = "f1_db"
+    # Cloud target only; empty means not configured. Credentials are not a setting: the Google
+    # client reads GOOGLE_APPLICATION_CREDENTIALS itself.
+    gcp_project_id: str = ""
+    gcs_bucket_name: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -65,6 +69,8 @@ class Settings:
             postgres_user=_read(env, "POSTGRES_USER", str, defaults.postgres_user),
             postgres_password=_read(env, "POSTGRES_PASSWORD", str, defaults.postgres_password),
             postgres_db=_read(env, "POSTGRES_DB", str, defaults.postgres_db),
+            gcp_project_id=_read(env, "GCP_PROJECT_ID", str, defaults.gcp_project_id),
+            gcs_bucket_name=_read(env, "GCS_BUCKET_NAME", str, defaults.gcs_bucket_name),
         )
         settings._validate()
         return settings

@@ -99,3 +99,9 @@ def test_jolpica_default_rate_stays_below_the_documented_limits() -> None:
 def test_invalid_jolpica_rate_is_rejected(env: dict[str, str]) -> None:
     with pytest.raises(ValueError, match="JOLPICA"):
         Settings.from_env(env)
+
+
+def test_gcs_settings_default_to_empty_and_are_read_from_env() -> None:
+    assert Settings.from_env({}).gcs_bucket_name == ""
+    settings = Settings.from_env({"GCS_BUCKET_NAME": "p-f1-raw", "GCP_PROJECT_ID": "p"})
+    assert (settings.gcs_bucket_name, settings.gcp_project_id) == ("p-f1-raw", "p")

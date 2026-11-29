@@ -102,6 +102,9 @@ services:
       # taken); inside the network Postgres always listens on 5432.
       POSTGRES_HOST: db
       POSTGRES_PORT: "5432"
+      # Fixed path inside the container; the key file itself is mounted per run (README, cloud
+      # ingestion). A host path from .env must never reach the container.
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp-key.json
     depends_on:
       db:
         condition: service_healthy

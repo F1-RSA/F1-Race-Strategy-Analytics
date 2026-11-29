@@ -11,6 +11,9 @@ dependencies = [
     "httpx==0.28.1",
     # The binary wheel bundles libpq, so the slim image needs no system packages.
     "psycopg[binary]==3.3.6",
+    # Only the cloud target uses it. Its dependencies (google-auth, google-api-core, protobuf,
+    # requests, ...) are not pinned, as with httpx and psycopg: they come in at their latest version.
+    "google-cloud-storage==3.17.2",
 ]
 
 [project.optional-dependencies]

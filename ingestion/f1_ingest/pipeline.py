@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 import psycopg
 
@@ -94,40 +94,63 @@ def select_sessions(
     return Selection(wanted, skipped, not_ready)
 
 
-def load_session(
-    session: Record,
-    *,
-    client: OpenF1Client,
-    sink: PostgresSink,
-    log: LoadLog,
-    conn: psycopg.Connection,
-    run_id: str,
-) -> None:
-    """Load the five endpoints of one session; raises on the first failing endpoint.
+class SessionStore(Protocol):
+    """Where sessions end up and how "already loaded" is known; one implementation per target."""
 
-    The `sessions` record was already fetched when the sessions were listed, so it is
-    written from there instead of being requested a second time. A session is loaded only
-    when all five endpoints are logged as success, so stopping here leaves it "not loaded".
-    """
-    session_key = session["session_key"]
-    for endpoint in ENDPOINTS:
-        log_id = log.start(run_id, endpoint, session_key)
-        try:
-            records = [session] if endpoint == "sessions" else client.fetch(endpoint, session_key)
-            # Data and `success` commit together: a success row proves the rows are there.
-            with conn.transaction():
-                row_count = sink.upsert(endpoint, records, run_id)
-                log.finish(log_id, row_count)
-        except Exception:
-            log.fail(log_id)
-            raise
+    def begin_run(self, run_id: str) -> None:
+        """Clean up after earlier killed runs, before the loaded sessions are read."""
+
+    def loaded_session_keys(self, seasons: Collection[int]) -> set[int]:
+        """Sessions that are completely loaded (the watermark). `seasons` narrows a listing."""
+
+    def load_session(self, session: Record, client: OpenF1Client, run_id: str) -> None:
+        """Load the five endpoints of one session; raises if any fails, leaving it not loaded."""
+
+
+class PostgresStore:
+    """Local target: raw.* tables, with meta.load_log as the watermark."""
+
+    def __init__(self, conn: psycopg.Connection) -> None:
+        self._conn = conn
+        self._log = LoadLog(conn)
+        self._sink = PostgresSink(conn)
+
+    def begin_run(self, run_id: str) -> None:
+        abandoned = self._log.abandon_stale_running(run_id)
+        if abandoned:
+            logger.warning("marked %d unfinished log rows of earlier runs as failed", abandoned)
+
+    def loaded_session_keys(self, seasons: Collection[int]) -> set[int]:
+        return self._log.loaded_session_keys(ENDPOINTS)
+
+    def load_session(self, session: Record, client: OpenF1Client, run_id: str) -> None:
+        """Load the five endpoints of one session; raises on the first failing endpoint.
+
+        The `sessions` record was already fetched when the sessions were listed, so it is
+        written from there instead of being requested a second time. A session is loaded only
+        when all five endpoints are logged as success, so stopping here leaves it "not loaded".
+        """
+        session_key = session["session_key"]
+        for endpoint in ENDPOINTS:
+            log_id = self._log.start(run_id, endpoint, session_key)
+            try:
+                records = (
+                    [session] if endpoint == "sessions" else client.fetch(endpoint, session_key)
+                )
+                # Data and `success` commit together: a success row proves the rows are there.
+                with self._conn.transaction():
+                    row_count = self._sink.upsert(endpoint, records, run_id)
+                    self._log.finish(log_id, row_count)
+            except Exception:
+                self._log.fail(log_id)
+                raise
 
 
 def run(
     sessions: list[Record],
     *,
     client: OpenF1Client,
-    conn: psycopg.Connection,
+    store: SessionStore,
     mode: Mode,
     session_types: Collection[str] | None,
     meeting_limit: int | None = None,
@@ -136,16 +159,11 @@ def run(
 ) -> RunResult:
     """Load the selected sessions one after the other; a failed session does not stop the rest."""
     result = RunResult(run_id or new_run_id())
-    log = LoadLog(conn)
-    sink = PostgresSink(conn)
-
-    abandoned = log.abandon_stale_running(result.run_id)
-    if abandoned:
-        logger.warning("marked %d unfinished log rows of earlier runs as failed", abandoned)
+    store.begin_run(result.run_id)
 
     selection = select_sessions(
         sessions,
-        loaded=log.loaded_session_keys(ENDPOINTS),
+        loaded=store.loaded_session_keys({s["year"] for s in sessions if "year" in s}),
         mode=mode,
         session_types=session_types,
         now=now or datetime.now(UTC),
@@ -166,9 +184,7 @@ def run(
     for session in to_load:
         key = session["session_key"]
         try:
-            load_session(
-                session, client=client, sink=sink, log=log, conn=conn, run_id=result.run_id
-            )
+            store.load_session(session, client, result.run_id)
         except Exception as exc:
             logger.exception("session %s failed", key)
             result.failed[key] = f"{type(exc).__name__}: {exc}"

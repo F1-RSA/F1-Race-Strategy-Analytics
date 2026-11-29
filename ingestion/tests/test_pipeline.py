@@ -9,7 +9,7 @@ import pytest
 from test_openf1 import FakeOpenF1
 
 from f1_ingest.openf1 import ENDPOINTS
-from f1_ingest.pipeline import not_ready_reason, run, select_sessions
+from f1_ingest.pipeline import PostgresStore, not_ready_reason, run, select_sessions
 from f1_ingest.state import LoadLog
 
 FIXTURES = Path(__file__).parent / "fixtures" / "openf1" / "session_9472"
@@ -150,7 +150,7 @@ def do_run(api: FakeOpenF1, conn: psycopg.Connection, sessions=None, mode="incre
         return run(
             sessions or [RACE],
             client=client,
-            conn=conn,
+            store=PostgresStore(conn),
             mode=mode,
             session_types={"Race"},
             **kw,
