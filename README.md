@@ -579,7 +579,7 @@ docker compose run --rm --no-deps \
 
 `--no-deps` keeps Docker from starting PostgreSQL: the cloud target does not need it. Without Docker, in a virtual environment with the package installed: `GOOGLE_APPLICATION_CREDENTIALS="$GCP_KEY_FILE" python -m f1_ingest.cli --season 2024 --meeting-limit 1 --target cloud`.
 
-Expected: `1 loaded, 0 already loaded, 0 not ready, 0 failed` and exit code 0. All options of the [CLI table](#load-data-with-the-ingestion-cli) apply except `--transform` and `--source jolpica`.
+Expected: `1 loaded, 0 already loaded, 0 not ready, 0 failed` and exit code 0, after about 10 seconds (measured: 11 s including the container start). All options of the [CLI table](#load-data-with-the-ingestion-cli) apply except `--transform` and `--source jolpica`.
 
 #### Verify
 
@@ -593,13 +593,19 @@ for e in sessions drivers laps stints pit; do
   gcloud storage cat "gs://$GCS_BUCKET_NAME/raw/source=openf1/endpoint=$e/season=2024/session_key=9472/data.json" | wc -l
 done
 
-# Every line is valid JSON
+# Every line is valid JSON (expected: 1129 valid lines)
 gcloud storage cat "gs://$GCS_BUCKET_NAME/raw/source=openf1/endpoint=laps/season=2024/session_key=9472/data.json" \
   | python3 -c "import sys, json; print(sum(1 for line in sys.stdin if json.loads(line)), 'valid lines')"
 
 # The marker: when, which run, how many records per endpoint
 gcloud storage cat "gs://$GCS_BUCKET_NAME/markers/source=openf1/season=2024/session_key=9472.json"
 ```
+
+Expected: the listing shows five `data.json` objects and one marker; the laps object is about 627 KB with the content type `application/x-ndjson`; the marker reads `{"session_key": 9472, "season": 2024, "run_id": "...", "written_at": "...", "counts": {"sessions": 1, "drivers": 20, "laps": 1129, "stints": 63, "pit": 43}}`.
+
+Repeat the load command: `0 loaded, 1 already loaded`, and no object changes (`gcloud storage ls -l -a -r "gs://$GCS_BUCKET_NAME/**"` shows the same generation numbers). With `--mode full` the objects get new generations and the same counts.
+
+> OpenF1 answers every request with 401 while a Formula 1 session is running (even for past sessions). The CLI then exits with 1 and writes nothing; run the command again after the session.
 
 #### Layout
 
