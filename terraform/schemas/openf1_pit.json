@@ -1,0 +1,41 @@
+[
+  {
+    "name": "date",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "Entry into the pit lane, ISO 8601 with offset; typed in staging."
+  },
+  {
+    "name": "meeting_key",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "driver_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "lap_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "lane_duration",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Seconds in the pit lane."
+  },
+  {
+    "name": "stop_duration",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Seconds stationary; often NULL."
+  },
+  {
+    "name": "pit_duration",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Deprecated by OpenF1, kept as sent."
+  }
+]

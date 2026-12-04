@@ -13,6 +13,11 @@ output "datasets" {
   value       = { for k, d in google_bigquery_dataset.this : k => d.dataset_id }
 }
 
+output "raw_tables" {
+  description = "External tables of the raw layer, as project.dataset.table per OpenF1 endpoint."
+  value       = { for k, t in google_bigquery_table.openf1_raw : k => "${var.project_id}.${t.dataset_id}.${t.table_id}" }
+}
+
 output "service_account_email" {
   description = "Service account the pipeline runs as."
   value       = google_service_account.pipeline.email

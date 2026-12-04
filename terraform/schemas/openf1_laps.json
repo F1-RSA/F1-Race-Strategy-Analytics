@@ -1,0 +1,70 @@
+[
+  {
+    "name": "meeting_key",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "driver_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "lap_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "date_start",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "Start of the lap, ISO 8601 with offset; typed in staging."
+  },
+  {
+    "name": "duration_sector_1",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Seconds."
+  },
+  {
+    "name": "duration_sector_2",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Seconds."
+  },
+  {
+    "name": "duration_sector_3",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Seconds."
+  },
+  {
+    "name": "i1_speed",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "km/h at intermediate 1."
+  },
+  {
+    "name": "i2_speed",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "km/h at intermediate 2."
+  },
+  {
+    "name": "st_speed",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "km/h at the speed trap."
+  },
+  {
+    "name": "is_pit_out_lap",
+    "type": "BOOLEAN",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "lap_duration",
+    "type": "FLOAT",
+    "mode": "NULLABLE",
+    "description": "Seconds; NULL for laps without a time."
+  }
+]
