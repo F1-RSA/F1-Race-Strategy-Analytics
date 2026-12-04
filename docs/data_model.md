@@ -158,3 +158,22 @@ The grain is the same as in `raw.*`: one line is one API record, unchanged.
 
 `season`, `session_key` (and `source`, `endpoint`) are Hive partition keys in the path. A session is
 loaded when its marker exists; the marker plays the role of the `success` rows in `meta.load_log`.
+
+## BigQuery raw layer (`f1_raw`)
+
+External tables over the cloud raw zone, one per OpenF1 endpoint (`terraform/external_tables.tf`).
+They hold no data; every query reads the objects in the bucket.
+
+| Table | Grain | Key (as in `raw.*`) |
+|-------|-------|---------------------|
+| `f1_raw.openf1_sessions` | session | `session_key` |
+| `f1_raw.openf1_drivers` | driver in a session | `session_key, driver_number` |
+| `f1_raw.openf1_laps` | lap of a driver | `session_key, driver_number, lap_number` |
+| `f1_raw.openf1_stints` | tyre stint of a driver | `session_key, driver_number, stint_number` |
+| `f1_raw.openf1_pit` | pit lane entry of a driver | `session_key, driver_number, date` |
+
+`season` and `session_key` are partition columns from the path, not from the record. The other
+columns are the record's fields with their JSON types (schemas in `terraform/schemas/`).
+Timestamps stay strings. `session_key` inside the record and the `segments_sector_*` arrays are
+not read. BigQuery does not enforce the keys: a duplicate in an API response would appear twice,
+and staging (F4) has to test uniqueness.

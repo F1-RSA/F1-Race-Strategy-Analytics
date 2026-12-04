@@ -1,0 +1,39 @@
+[
+  {
+    "name": "meeting_key",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "driver_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "stint_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "lap_start",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "lap_end",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "compound",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "SOFT, MEDIUM, HARD, INTERMEDIATE, WET or UNKNOWN."
+  },
+  {
+    "name": "tyre_age_at_start",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "Laps on the tyre before the stint."
+  }
+]

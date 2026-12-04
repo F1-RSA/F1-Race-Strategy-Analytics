@@ -129,6 +129,8 @@ F1-Race-Strategy-Analytics/
 ├── flows/
 │   └── f1_weekly_ingestion.yml       # Kestra flow, loaded automatically at startup
 ├── terraform/                  # GCS bucket, BigQuery datasets, service account and its roles
+│   ├── external_tables.tf            # Raw layer: BigQuery external tables over the bucket (F3)
+│   ├── schemas/                      # One BigQuery schema per OpenF1 endpoint
 │   └── terraform.tfvars.example      # Copy to terraform.tfvars and set project_id
 ├── sql/                        # Empty placeholder (the transformation SQL lives in ingestion/f1_ingest/sql/)
 └── img/                        # Logo and banner used in the README
@@ -494,7 +496,7 @@ cd terraform
 cp terraform.tfvars.example terraform.tfvars
 # edit terraform.tfvars: project_id = "<your-project-id>"
 
-# 3. Create the resources (about 1-2 minutes, 14 resources on an empty project)
+# 3. Create the resources (about 1-2 minutes, 19 resources on an empty project)
 terraform init
 terraform plan
 terraform apply
@@ -616,7 +618,7 @@ markers/source=openf1/season=<year>/session_key=<key>.json                      
 
 The `raw/` paths are Hive partitions for BigQuery (F3: one external table per endpoint over `raw/source=openf1/endpoint=<endpoint>/`). The markers are outside `raw/`, so a table over `raw/` can never read them as data.
 
-> **For F3 (not tested yet, from the BigQuery documentation):** Hive partition keys and columns inside the files must not overlap. The OpenF1 records contain `session_key`, which is also a path key. The table definition has to take this into account (for example an explicit schema without that column plus `ignore_unknown_values`); the choice is made in F3.
+> Hive partition keys and columns inside the files must not overlap, and the OpenF1 records contain `session_key`. The external tables therefore use an explicit schema without that column (see [Raw layer in BigQuery](#raw-layer-in-bigquery)).
 
 #### Incremental, full and after a failure
 
@@ -624,6 +626,66 @@ The `raw/` paths are Hive partitions for BigQuery (F3: one external table per en
 - **`--mode full`:** rewrites every selected session (the same objects, the marker last). Use it to pick up corrections by OpenF1.
 - **After a failure or a killed run:** a session without a marker counts as not loaded. Its objects of the failed attempt are overwritten when the next run loads it, so just run the same command again. If the rerun returns fewer records, the objects are replaced, so no stale lines remain.
 - One run at a time: two runs that load the same session at once overwrite each other's objects (the result is still complete, but both do the work).
+
+### Raw layer in BigQuery
+
+The dataset `f1_raw` holds one **external table** per OpenF1 endpoint over the raw zone. BigQuery reads the NDJSON objects in the bucket at query time, so a session is queryable as soon as the cloud ingestion has written it. There is no load step, no scheduled job and no copy of the data. Terraform creates the tables together with the rest of the infrastructure ([`terraform/external_tables.tf`](terraform/external_tables.tf), one schema file per table in [`terraform/schemas/`](terraform/schemas/)).
+
+| Table | Reads | Grain |
+|-------|-------|-------|
+| `f1_raw.openf1_sessions` | `raw/source=openf1/endpoint=sessions/*` | one row per session |
+| `f1_raw.openf1_drivers` | `raw/source=openf1/endpoint=drivers/*` | one row per driver and session |
+| `f1_raw.openf1_laps` | `raw/source=openf1/endpoint=laps/*` | one row per lap of a driver |
+| `f1_raw.openf1_stints` | `raw/source=openf1/endpoint=stints/*` | one row per tyre stint of a driver |
+| `f1_raw.openf1_pit` | `raw/source=openf1/endpoint=pit/*` | one row per pit lane entry |
+
+**Columns:** the fields of the API record with the types JSON already has (`INTEGER`, `FLOAT`, `BOOLEAN`, `STRING`), plus the two partition columns `season` and `session_key` (`INTEGER`), which come from the object path. Timestamps (`date_start`, `date_end`, `date`) and `gmt_offset` stay strings as the API sent them and are typed in dbt staging (F4).
+
+**Not in the tables, on purpose** (the table setting `ignore_unknown_values` skips them):
+
+- `session_key` inside the records: it is the same value as the path key, and a column with the name of a partition key is not allowed.
+- `segments_sector_1/2/3` of `laps`: arrays with `null` elements (for example `[null, 2048, 2049]`), which a BigQuery array column cannot hold. The pipeline does not use mini-sector data. The objects in the bucket still contain them.
+- Fields that OpenF1 adds later. They do not break the tables, but they stay invisible until they are added to the schema file.
+
+**Why external and not native tables:** see [decisions.md](docs/decisions.md) (F3). In short, the bucket is already the single copy of the raw data. An external table makes a new session visible without a load job and without a second state that could drift from the bucket. The data volume (a few MB per season) is too small for native storage to matter.
+
+#### Create
+
+The tables are part of `terraform apply` (see [Apply](#apply)). On a project where F1 is already applied, the same command adds the five tables:
+
+```bash
+cd terraform
+terraform apply          # plan: 5 to add (the external tables)
+terraform output raw_tables
+```
+
+#### Verify
+
+Load at least one weekend first ([Load one race weekend](#load-one-race-weekend)). Then, with `gcloud` logged in as a person with access to the project:
+
+```bash
+PROJECT_ID=$(terraform -chdir=terraform output -raw project_id)
+
+# The five tables
+bq ls --project_id=$PROJECT_ID f1_raw
+
+# Rows per table and session (session 9472: sessions 1, drivers 20, laps 1129, stints 63, pit 43)
+bq query --project_id=$PROJECT_ID --use_legacy_sql=false '
+SELECT "sessions" AS t, session_key, COUNT(*) AS n FROM f1_raw.openf1_sessions GROUP BY session_key
+UNION ALL SELECT "drivers", session_key, COUNT(*) FROM f1_raw.openf1_drivers GROUP BY session_key
+UNION ALL SELECT "laps", session_key, COUNT(*) FROM f1_raw.openf1_laps GROUP BY session_key
+UNION ALL SELECT "stints", session_key, COUNT(*) FROM f1_raw.openf1_stints GROUP BY session_key
+UNION ALL SELECT "pit", session_key, COUNT(*) FROM f1_raw.openf1_pit GROUP BY session_key
+ORDER BY session_key, t'
+
+# Partition pruning: a filter on session_key reads only that session's object
+bq query --project_id=$PROJECT_ID --use_legacy_sql=false --dry_run \
+  'SELECT lap_number, lap_duration FROM f1_raw.openf1_laps WHERE season = 2024 AND session_key = 9472'
+```
+
+Expected: one row per endpoint and loaded session with the counts of the [cloud ingestion check](#verify-1). After a further cloud run, the new sessions appear in the same query without another command.
+
+> **Order matters:** BigQuery reads only objects that exist. A query on a table whose prefix is still empty fails or returns no rows, so run the cloud ingestion before the first query.
 
 ---
 

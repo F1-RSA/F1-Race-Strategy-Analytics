@@ -1,0 +1,59 @@
+[
+  {
+    "name": "meeting_key",
+    "type": "INTEGER",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "driver_number",
+    "type": "INTEGER",
+    "mode": "NULLABLE",
+    "description": "Car number; key together with session_key."
+  },
+  {
+    "name": "broadcast_name",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "full_name",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "name_acronym",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "team_name",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "team_colour",
+    "type": "STRING",
+    "mode": "NULLABLE",
+    "description": "Hex colour without #."
+  },
+  {
+    "name": "first_name",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "last_name",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "headshot_url",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  },
+  {
+    "name": "country_code",
+    "type": "STRING",
+    "mode": "NULLABLE"
+  }
+]
