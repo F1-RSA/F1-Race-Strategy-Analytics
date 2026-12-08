@@ -715,7 +715,9 @@ export DBT_PROJECT_DIR=transformation/dbt DBT_PROFILES_DIR=transformation/dbt
 ~/.venvs/f1-dbt/bin/dbt build
 ```
 
-Expected: `All checks passed!`, then `PASS=12 WARN=0 ERROR=0` (5 views, 7 tables).
+Expected: `All checks passed!`, then 80 nodes (5 views, 7 tables, 68 data tests) with `ERROR=0`. For the season 2024, `PASS=75 WARN=5` is expected ⁴.
+
+⁴ Derived from the OpenF1 data of 2024, not yet from a dbt run: see [Data quality tests](#data-quality-tests).
 
 #### Verify
 
@@ -757,6 +759,32 @@ Expected, as of 2026-12-08 (OpenF1 can change its data):
 The second query returns `SAR 4 SOFT 14 0 0.176`, `RIC 3 SOFT 20 0 0.123` and `BOT 2 HARD 16 0 0.099`, the same slopes as the midterm query in [docs/queries/](docs/queries/degradation_per_stint.sql).
 
 ³ The rows of that session in the full build; a build over only this session was not run.
+
+#### Data quality tests
+
+`dbt build` runs the tests right after each model. A test with severity **error** fails the build and skips the models that depend on it; a **warn** only reports. `dbt test` runs the tests alone.
+
+| What | Where | Severity |
+|------|-------|----------|
+| Grain: unique and not-null keys, on the staging views and on every mart | `models/staging/schema.yml`, `models/marts/schema.yml` | error |
+| Foreign keys: session, circuit, driver in a session, stint of a lap and of a pit stop | `models/marts/schema.yml` | error |
+| `compound` is one of SOFT, MEDIUM, HARD, INTERMEDIATE, WET, UNKNOWN | `models/marts/schema.yml` | error |
+| Impossible values: lap time under 40 s, negative tyre age or pit duration, lap number outside 1 to 100 | `models/marts/schema.yml` | error |
+| More than 1 % of the laps of a season without a stint | `tests/laps_without_stint_share.sql` | error |
+| Implausible but known: lap time over 300 s, pit lane over 120 s (red flags) | `models/marts/schema.yml` | warn |
+| Known gaps: laps without a stint or without a time, drivers or sessions without laps | `models/marts/schema.yml`, `tests/` | warn |
+
+Expected warnings for 2024: 33 laps over 300 s, 100 laps without a time, 47 laps without a stint, 50 pit lane entries over 120 s, 1 driver without a lap.
+
+#### Partitioning and clustering
+
+`fct_laps` is partitioned by `season` (integer range) and clustered by `session_key`, `driver_number`. To compare the bytes processed with an unpartitioned copy of the same rows (needs `bq` logged in and a built `fct_laps`):
+
+```bash
+bash docs/queries/partitioning_bytes.sh
+```
+
+The measured values are not recorded yet. With one season of a few MB, little or no saving is expected ([decisions.md](docs/decisions.md), F5).
 
 > **Read the degradation mart with care.** The slopes are not corrected for fuel load, which makes them too low, and safety car laps can dominate them. Filter on `slow_laps = 0` before comparing stints.
 
@@ -952,7 +980,7 @@ The details and the reasons are in the "Known limits" of each entry in [docs/dec
 - Laps without a stint have no compound or tyre age (0.21 % of the laps of 2024, reported per session); nothing is guessed. Only 2024 was checked for the data patterns.
 - `tyre_age_laps` is not on the same scale in all sessions: with a shared boundary lap the out lap has age 1, otherwise 0 (one lap, only for the first lap of each stint after the first). The "earliest stint" rule was verified against `/pit` for one session only.
 - Lap times are not corrected for fuel load or traffic, so averages by tyre age mix these effects and degradation slopes are understated.
-- The four points above describe the local view. For the cloud marts (details in [decisions.md](docs/decisions.md), F4): OpenF1 only, so there is no Jolpica data, no id mapping and no undercut mart; no dbt tests yet; sessions whose load has not finished are visible; pit lane times include red flag waiting time; `mart_stint_degradation` is not fuel-corrected (use `slow_laps = 0`).
+- The four points above describe the local view. For the cloud marts (details in [decisions.md](docs/decisions.md), F4): OpenF1 only, so there is no Jolpica data, no id mapping and no undercut mart; sessions whose load has not finished are visible; pit lane times include red flag waiting time; `mart_stint_degradation` is not fuel-corrected (use `slow_laps = 0`).
 
 **Orchestration and security**
 - Kestra starts the ingestion containers through `/var/run/docker.sock`. A root process with that socket controls the host's Docker, which is in effect root on the host. Mitigations: the UI and the database ports are bound to `127.0.0.1`, the UI needs a login, and only `flows/` is mounted (read-only). Not done: a socket proxy, rootless Docker.
