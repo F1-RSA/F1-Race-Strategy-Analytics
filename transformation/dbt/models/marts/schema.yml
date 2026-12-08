@@ -138,16 +138,39 @@ models:
       - name: meeting_key
         description: Race weekend.
       - name: compound
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: SOFT, MEDIUM, HARD, INTERMEDIATE, WET or UNKNOWN, as sent.
       - name: lap_start
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 1
+                max_value: 100
         description: First lap.
       - name: lap_end
         description: Last lap.
       - name: stint_length_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+                max_value: 100
         description: >
           lap_end - lap_start + 1. Can be 0 (tyres changed under a red flag on lap 1), and stints
           that share a lap both count it.
       - name: tyre_age_at_start_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+          - in_range:
+              arguments:
+                max_value: 60
+              config:
+                severity: warn
         description: Laps on the tyre before the stint.
 
   - name: fct_pit_stops
@@ -197,19 +220,40 @@ models:
       - name: lap_number
         description: Lap of the entry (the in-lap).
       - name: pit_lane_duration_s
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+          - in_range:
+              arguments:
+                max_value: 120
+              config:
+                severity: warn
         description: >
           Seconds in the pit lane, as sent (lane_duration, else the deprecated pit_duration).
           Includes red flag waiting time; filter long values (for example over 120 s) before
           averaging.
       - name: stop_duration_s
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
         description: Seconds stationary; often NULL.
       - name: stint_number_in
         description: Stint driven on the way in.
       - name: stint_number_out
         description: Next stint, if it starts on the pit lap or the lap after; else NULL.
       - name: compound_in
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: Compound of stint_number_in.
       - name: compound_out
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: Compound of stint_number_out.
       - name: is_same_tyre_set
         description: >
@@ -250,6 +294,10 @@ models:
       - name: lap_number
         data_tests:
           - not_null
+          - in_range:
+              arguments:
+                min_value: 1
+                max_value: 100
         description: Counts from 1. Key, part 3.
       - name: season
         data_tests:
@@ -262,6 +310,15 @@ models:
       - name: lap_started_at
         description: Start of the lap (UTC); can be NULL.
       - name: lap_duration_s
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 40
+          - in_range:
+              arguments:
+                max_value: 300
+              config:
+                severity: warn
         description: Lap time in seconds; NULL if OpenF1 has none.
       - name: has_lap_time
         description: lap_duration_s is present.
@@ -272,8 +329,21 @@ models:
       - name: stint_number
         description: Stint the lap was assigned to; NULL if none covers it.
       - name: compound
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: Compound of that stint; NULL if none.
       - name: tyre_age_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+          - in_range:
+              arguments:
+                max_value: 100
+              config:
+                severity: warn
         description: Tyre age at start of the stint plus laps since lap_start.
       - name: is_stint_corrected
         description: >
@@ -314,10 +384,22 @@ models:
       - name: circuit_key
         description: Joins dim_circuits.
       - name: compound
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD"]
         description: SOFT, MEDIUM or HARD.
       - name: laps_used
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 12
         description: Usable laps that enter the slope.
       - name: slow_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
         description: >
           Heuristic: how many of laps_used are more than var degradation_slow_lap_threshold (15 %)
           slower than the session median. Race control data is not loaded, so safety car laps cannot
