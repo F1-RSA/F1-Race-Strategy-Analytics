@@ -1,0 +1,25 @@
+version: 2
+
+sources:
+  - name: openf1
+    schema: f1_raw
+    description: >
+      External tables over the raw zone in Cloud Storage (terraform/external_tables.tf). One row per
+      API record. season and session_key come from the object path. BigQuery enforces no keys, and
+      the tables also show sessions whose load has not finished (no marker yet).
+    tables:
+      - name: sessions
+        identifier: openf1_sessions
+        description: "Grain: session_key."
+      - name: drivers
+        identifier: openf1_drivers
+        description: "Grain: session_key, driver_number."
+      - name: laps
+        identifier: openf1_laps
+        description: "Grain: session_key, driver_number, lap_number."
+      - name: stints
+        identifier: openf1_stints
+        description: "Grain: session_key, driver_number, stint_number."
+      - name: pit
+        identifier: openf1_pit
+        description: "Grain: session_key, driver_number, date (pit lane entry)."

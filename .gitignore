@@ -76,3 +76,9 @@ docs/presentations/
 
 # Claude Code local settings
 .claude/
+
+# dbt: build output, installed packages, local user id
+transformation/dbt/target/
+transformation/dbt/dbt_packages/
+transformation/dbt/logs/
+.user.yml

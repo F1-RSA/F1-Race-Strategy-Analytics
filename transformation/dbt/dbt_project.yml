@@ -1,0 +1,32 @@
+name: f1_rsa
+version: "1.0.0"
+config-version: 2
+profile: f1_rsa
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+clean-targets: ["target", "dbt_packages"]
+
+flags:
+  send_anonymous_usage_stats: false
+
+vars:
+  # Fewest usable laps a stint needs to get a slope in mart_stint_degradation. 12 as in
+  # docs/queries/degradation_per_stint.sql, so the two can be compared.
+  degradation_min_laps: 12
+  # A lap this much slower than the session median counts in slow_laps (0.15 = 15 %). A heuristic
+  # for neutralised laps: race control data is not loaded.
+  degradation_slow_lap_threshold: 0.15
+
+# The datasets are created by Terraform (terraform/bigquery.tf). The names are used as they are,
+# see macros/generate_schema_name.sql.
+models:
+  f1_rsa:
+    staging:
+      +materialized: view
+      +schema: f1_staging
+    # Full refresh on every run: the data is small, and a rebuild from the raw zone gives the same
+    # result however often it runs.
+    marts:
+      +materialized: table
+      +schema: f1_marts
