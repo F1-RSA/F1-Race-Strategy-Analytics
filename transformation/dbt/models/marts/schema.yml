@@ -319,6 +319,9 @@ models:
                 max_value: 300
               config:
                 severity: warn
+          - not_null:
+              config:
+                severity: warn
         description: Lap time in seconds; NULL if OpenF1 has none.
       - name: has_lap_time
         description: lap_duration_s is present.
@@ -327,6 +330,10 @@ models:
       - name: is_in_lap
         description: The pit data has an entry for this driver and lap number.
       - name: stint_number
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
         description: Stint the lap was assigned to; NULL if none covers it.
       - name: compound
         data_tests:
