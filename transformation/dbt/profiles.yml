@@ -1,0 +1,20 @@
+# Connection profile. It is committed because it holds no values of its own: both come from the
+# environment, and the key file lives outside the repository.
+#
+#   GCP_PROJECT_ID                  your Google Cloud project
+#   GOOGLE_APPLICATION_CREDENTIALS  path of the service-account key file. On the host, export it in
+#                                   the shell that runs dbt; in a container it is the path of the
+#                                   read-only mount, /run/secrets/gcp-key.json.
+f1_rsa:
+  target: dev
+  outputs:
+    dev:
+      type: bigquery
+      method: service-account
+      keyfile: "{{ env_var('GOOGLE_APPLICATION_CREDENTIALS') }}"
+      project: "{{ env_var('GCP_PROJECT_ID') }}"
+      dataset: f1_staging
+      # Same location as the bucket and the datasets (terraform var "region").
+      location: europe-west6
+      threads: 4
+      job_execution_timeout_seconds: 300

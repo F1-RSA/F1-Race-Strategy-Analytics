@@ -1,0 +1,5 @@
+# dbt for the cloud transformation (F4), installed in its own virtual environment: its
+# dependencies are many and must not mix with the ingestion package. Python 3.11.
+# The two direct dependencies are pinned, their dependencies are not (as in ingestion/).
+dbt-core==1.12.7
+dbt-bigquery==1.12.4
