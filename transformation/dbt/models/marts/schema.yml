@@ -1,0 +1,220 @@
+version: 2
+
+# Grain and columns of every mart. No tests yet: uniqueness, relationships and accepted values are
+# part of F5.
+
+models:
+  - name: dim_sessions
+    description: "Dimension. Grain: one row per session (session_key). Races and Sprints as loaded."
+    columns:
+      - name: session_key
+        description: OpenF1 session id. Key.
+      - name: season
+        description: Year, from the object path of the raw zone.
+      - name: meeting_key
+        description: OpenF1 id of the race weekend.
+      - name: circuit_key
+        description: Joins dim_circuits.
+      - name: session_type
+        description: As sent by OpenF1; Sprints have the type Race.
+      - name: session_name
+        description: Race or Sprint for the loaded sessions.
+      - name: session_start_at
+        description: Start (UTC).
+      - name: session_end_at
+        description: End (UTC).
+      - name: gmt_offset
+        description: Local offset to UTC, as text.
+      - name: is_cancelled
+        description: As sent by OpenF1.
+
+  - name: dim_drivers
+    description: >
+      Dimension. Grain: one row per driver in a session (session_key, driver_number). Not one row per
+      car number, because numbers are reused across seasons and a driver's team can change between
+      sessions. Facts join on both columns. OpenF1 sends no stable driver id; to follow one person,
+      group by full_name.
+    columns:
+      - name: session_key
+        description: Key, part 1.
+      - name: driver_number
+        description: Car number. Key, part 2.
+      - name: season
+        description: Year.
+      - name: full_name
+        description: Name as sent by OpenF1.
+      - name: first_name
+        description: First name.
+      - name: last_name
+        description: Last name.
+      - name: broadcast_name
+        description: Short name used on screen.
+      - name: name_acronym
+        description: Three letters, for example VER.
+      - name: team_name
+        description: Team in this session.
+      - name: team_colour_hex
+        description: Hex colour without "#".
+      - name: country_code
+        description: Nationality code; can be NULL.
+      - name: headshot_url
+        description: Picture URL.
+
+  - name: dim_circuits
+    description: >
+      Dimension. Grain: one row per circuit (circuit_key), taken from the circuit fields of the
+      sessions. The latest session per circuit wins, so the current name is shown.
+    columns:
+      - name: circuit_key
+        description: OpenF1 circuit id. Key.
+      - name: circuit_name
+        description: OpenF1 circuit_short_name.
+      - name: location
+        description: Place.
+      - name: country_key
+        description: OpenF1 country id.
+      - name: country_code
+        description: Country code.
+      - name: country_name
+        description: Country.
+
+  - name: fct_stints
+    description: >
+      Fact. Grain: one row per tyre stint of a driver (session_key, driver_number, stint_number), as
+      OpenF1 defines it; a stint can also start after a pit lane pass without a tyre change.
+    columns:
+      - name: session_key
+        description: Key, part 1.
+      - name: driver_number
+        description: Key, part 2.
+      - name: stint_number
+        description: Counts from 1 per driver and session. Key, part 3.
+      - name: season
+        description: Year.
+      - name: meeting_key
+        description: Race weekend.
+      - name: compound
+        description: SOFT, MEDIUM, HARD, INTERMEDIATE, WET or UNKNOWN, as sent.
+      - name: lap_start
+        description: First lap.
+      - name: lap_end
+        description: Last lap.
+      - name: stint_length_laps
+        description: >
+          lap_end - lap_start + 1. Can be 0 (tyres changed under a red flag on lap 1), and stints
+          that share a lap both count it.
+      - name: tyre_age_at_start_laps
+        description: Laps on the tyre before the stint.
+
+  - name: fct_pit_stops
+    description: >
+      Fact. Grain: one row per pit lane entry (session_key, driver_number, pit_entry_at). Not every
+      entry is a tyre change.
+    columns:
+      - name: session_key
+        description: Key, part 1.
+      - name: driver_number
+        description: Key, part 2.
+      - name: pit_entry_at
+        description: Entry into the pit lane (UTC). Key, part 3.
+      - name: season
+        description: Year.
+      - name: meeting_key
+        description: Race weekend.
+      - name: lap_number
+        description: Lap of the entry (the in-lap).
+      - name: pit_lane_duration_s
+        description: >
+          Seconds in the pit lane, as sent (lane_duration, else the deprecated pit_duration).
+          Includes red flag waiting time; filter long values (for example over 120 s) before
+          averaging.
+      - name: stop_duration_s
+        description: Seconds stationary; often NULL.
+      - name: stint_number_in
+        description: Stint driven on the way in.
+      - name: stint_number_out
+        description: Next stint, if it starts on the pit lap or the lap after; else NULL.
+      - name: compound_in
+        description: Compound of stint_number_in.
+      - name: compound_out
+        description: Compound of stint_number_out.
+      - name: is_same_tyre_set
+        description: >
+          TRUE if the compound is the same and the tyre age carries on, so no tyres were changed
+          (drive-through, pass behind a safety car). NULL if it cannot be told.
+
+  - name: fct_laps
+    description: >
+      Fact. Grain: one row per lap of a driver (session_key, driver_number, lap_number), exactly the
+      rows of the raw laps. Compound and tyre age come from the stints.
+    columns:
+      - name: session_key
+        description: Key, part 1.
+      - name: driver_number
+        description: Key, part 2.
+      - name: lap_number
+        description: Counts from 1. Key, part 3.
+      - name: season
+        description: Year.
+      - name: meeting_key
+        description: Race weekend.
+      - name: circuit_key
+        description: Copied from the session so that laps can be compared by circuit without a join.
+      - name: lap_started_at
+        description: Start of the lap (UTC); can be NULL.
+      - name: lap_duration_s
+        description: Lap time in seconds; NULL if OpenF1 has none.
+      - name: has_lap_time
+        description: lap_duration_s is present.
+      - name: is_pit_out_lap
+        description: Lap that starts in the pit lane, from OpenF1.
+      - name: is_in_lap
+        description: The pit data has an entry for this driver and lap number.
+      - name: stint_number
+        description: Stint the lap was assigned to; NULL if none covers it.
+      - name: compound
+        description: Compound of that stint; NULL if none.
+      - name: tyre_age_laps
+        description: Tyre age at start of the stint plus laps since lap_start.
+      - name: is_stint_corrected
+        description: >
+          TRUE where the in-lap rule gave another stint than the lap ranges alone (the new stint
+          started on the in-lap).
+
+  - name: mart_stint_degradation
+    description: >
+      Use-case mart. Grain: one row per stint with at least var degradation_min_laps (12) usable
+      laps (session_key, driver_number, stint_number). Usable: has a lap time, not a pit-out lap, not
+      an in-lap, dry compound, known tyre age. NOT corrected for fuel load; filter on slow_laps = 0.
+    columns:
+      - name: session_key
+        description: Key, part 1.
+      - name: driver_number
+        description: Key, part 2.
+      - name: stint_number
+        description: Key, part 3.
+      - name: season
+        description: Year.
+      - name: meeting_key
+        description: Race weekend.
+      - name: circuit_key
+        description: Joins dim_circuits.
+      - name: compound
+        description: SOFT, MEDIUM or HARD.
+      - name: laps_used
+        description: Usable laps that enter the slope.
+      - name: slow_laps
+        description: >
+          Heuristic: how many of laps_used are more than var degradation_slow_lap_threshold (15 %)
+          slower than the session median. Race control data is not loaded, so safety car laps cannot
+          be identified directly.
+      - name: first_tyre_age_laps
+        description: Lowest tyre age used.
+      - name: last_tyre_age_laps
+        description: Highest tyre age used.
+      - name: avg_lap_duration_s
+        description: Mean lap time of the used laps.
+      - name: degradation_s_per_lap
+        description: >
+          Least-squares slope of lap time over tyre age, seconds per lap of age. Positive means
+          slower with age.

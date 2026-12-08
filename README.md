@@ -63,20 +63,23 @@ Unchanged from v0.1: Cloud Storage as the data lake, BigQuery with dbt for the c
 
 ---
 
-## Data model (target grain)
+## Data model
 
-| Table | One row represents | Key columns |
-|-------|--------------------|-------------|
-| `fct_laps` | One lap of one driver in one session | `session_key`, `driver_number`, `lap_number`, `lap_duration_s`, `compound`, `tyre_age_laps` ¹ |
-| `fct_stints` | One continuous tyre stint | `session_key`, `driver_number`, `stint_number`, `compound`, `lap_start`, `lap_end`, `tyre_age_at_start` |
-| `fct_pit_stops` | One pit stop entry/exit | `session_key`, `driver_number`, `lap_number`, `pit_duration_s`, `compound_in`, `compound_out` ² |
-| `dim_drivers` | One driver (slowly changing) | `driver_number`, `full_name`, `team_name`, `nationality` |
-| `dim_circuits` | One circuit | `circuit_key`, `circuit_name`, `location`, `country` |
-| `dim_sessions` | One race weekend session | `session_key`, `session_type`, `meeting_key`, `date_start` |
+The marts in BigQuery (`f1_marts`), built by dbt from the OpenF1 data. All columns are described in [`transformation/dbt/models/marts/schema.yml`](transformation/dbt/models/marts/schema.yml); how to build them is in [Transformation with dbt](#transformation-with-dbt).
 
-> ¹ `compound` and `tyre_age_laps` are not present in the OpenF1 `/laps` endpoint. They are derived by joining laps with the `/stints` endpoint on `(session_key, driver_number, lap_number BETWEEN lap_start AND lap_end)`. The midterm implements this as the view `core.laps_enriched`; the overlap rule is in [docs/data_model.md](docs/data_model.md).
+| Table | Kind | One row represents | Key |
+|-------|------|--------------------|-----|
+| `fct_laps` | fact | One lap of one driver in one session, with compound and tyre age ¹ | `session_key`, `driver_number`, `lap_number` |
+| `fct_stints` | fact | One tyre stint of a driver, as OpenF1 defines it | `session_key`, `driver_number`, `stint_number` |
+| `fct_pit_stops` | fact | One pit lane entry (not always a tyre change), with the compound before and after ² | `session_key`, `driver_number`, `pit_entry_at` |
+| `dim_drivers` | dimension | One driver in one session (car numbers are reused, teams change) | `session_key`, `driver_number` |
+| `dim_circuits` | dimension | One circuit | `circuit_key` |
+| `dim_sessions` | dimension | One session (Race or Sprint) | `session_key` |
+| `mart_stint_degradation` | use case | One stint with at least 12 usable laps: lap time slope over tyre age | `session_key`, `driver_number`, `stint_number` |
+
+> ¹ `compound` and `tyre_age_laps` are not present in the OpenF1 `/laps` endpoint. They are derived from `/stints` by lap range; if two stints cover a lap, the earlier one wins, and a lap with a pit entry takes the stint of the previous lap (see [decisions.md](docs/decisions.md), F4).
 >
-> ² `compound_in` and `compound_out` are also not present in the OpenF1 `/pit` endpoint. They are derived from the stints preceding and following each pit stop.
+> ² `compound_in` and `compound_out` are also not present in the OpenF1 `/pit` endpoint. They are derived from the stints before and after each entry.
 >
 > Sample raw API responses for both sources are available in [`docs/sample_data/`](docs/sample_data/).
 
@@ -132,11 +135,13 @@ F1-Race-Strategy-Analytics/
 │   ├── external_tables.tf            # Raw layer: BigQuery external tables over the bucket (F3)
 │   ├── schemas/                      # One BigQuery schema per OpenF1 endpoint
 │   └── terraform.tfvars.example      # Copy to terraform.tfvars and set project_id
-├── sql/                        # Empty placeholder (the transformation SQL lives in ingestion/f1_ingest/sql/)
+├── transformation/dbt/         # Cloud transformation (F4): BigQuery staging views and marts
+│   ├── dbt_project.yml, profiles.yml, requirements.txt
+│   ├── macros/                       # Dataset names are used without a prefix
+│   └── models/                       # sources.yml, staging/, marts/ (with schema.yml)
+├── sql/                        # Empty placeholder (the midterm SQL lives in ingestion/f1_ingest/sql/)
 └── img/                        # Logo and banner used in the README
 ```
-
-`transformation/dbt/` does not exist yet; it belongs to the final milestone (see backlog).
 
 ---
 
@@ -398,6 +403,8 @@ docker compose exec db psql -U f1 -d f1_db -c "SELECT lap_number, stint_number, 
 ```
 
 Expected: `3029 | 3029`; `0`; `0, 0, 36` for 9472, 9480 and 9488; and for driver 27 laps 15 to 17 `HARD` (stint 1, tyre age 14 to 16), laps 18 and 19 `MEDIUM` (stint 2, tyre age 1 and 2, lap 18 is the pit-out lap).
+
+> **These results may not reproduce on freshly loaded data** (observed on 2026-12-08): OpenF1 now sends no overlapping stints for 2024. For driver 27 in Australia stint 1 ends on lap 16 and stint 2 starts on lap 17, so the checks that involve session 9488 (36 laps returned twice, lap 17 `HARD`, and the tyre age sum below) are expected to differ. The local view was not rerun to confirm this; the dbt model `fct_laps` handles the new shape ([decisions.md](docs/decisions.md), F4).
 
 The example queries for the use case are in [docs/queries/](docs/queries/): average lap time by compound and tyre age, and degradation per stint. Each file has its explanation and the real result. Run one with `docker compose exec -T db psql -U f1 -d f1_db < docs/queries/degradation_per_stint.sql`.
 
@@ -687,6 +694,72 @@ Expected: one row per endpoint and loaded session with the counts of the [cloud 
 
 > **Order matters:** BigQuery reads only objects that exist. A query on a table whose prefix is still empty fails or returns no rows, so run the cloud ingestion before the first query.
 
+### Transformation with dbt
+
+dbt reads the external tables in `f1_raw` and builds typed views in `f1_staging` and tables in `f1_marts` ([`transformation/dbt/`](transformation/dbt/), tables and grain in [Data model](#data-model)). Every run rebuilds the marts completely from the raw zone, so a rerun is safe.
+
+**Prerequisites:** [Terraform applied](#apply), at least one weekend [loaded into the bucket](#load-one-race-weekend), the service account key of [Credentials](#credentials), `GCP_PROJECT_ID` set in `.env`, Python 3.11, and `gcloud`/`bq` logged in for the checks. Run everything from the repository root.
+
+```bash
+# 1. Once: dbt in its own virtual environment, outside the repository
+python3.11 -m venv ~/.venvs/f1-dbt
+~/.venvs/f1-dbt/bin/pip install -r transformation/dbt/requirements.txt
+
+# 2. In every new shell. The key path is only exported here, not written to .env
+set -a; . ./.env; set +a
+export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/f1-rsa/f1-pipeline-key.json"
+export DBT_PROJECT_DIR=transformation/dbt DBT_PROFILES_DIR=transformation/dbt
+
+# 3. Test the connection, then build everything (about 10 seconds for one season)
+~/.venvs/f1-dbt/bin/dbt debug
+~/.venvs/f1-dbt/bin/dbt build
+```
+
+Expected: `All checks passed!`, then `PASS=12 WARN=0 ERROR=0` (5 views, 7 tables).
+
+#### Verify
+
+```bash
+# Rows and distinct keys per mart (the two numbers of a line must be equal)
+bq query --project_id="$GCP_PROJECT_ID" --use_legacy_sql=false '
+SELECT "dim_circuits" AS mart, COUNT(*) AS row_count, COUNT(DISTINCT circuit_key) AS distinct_keys FROM f1_marts.dim_circuits
+UNION ALL SELECT "dim_drivers", COUNT(*), COUNT(DISTINCT FORMAT("%d-%d", session_key, driver_number)) FROM f1_marts.dim_drivers
+UNION ALL SELECT "dim_sessions", COUNT(*), COUNT(DISTINCT session_key) FROM f1_marts.dim_sessions
+UNION ALL SELECT "fct_laps", COUNT(*), COUNT(DISTINCT FORMAT("%d-%d-%d", session_key, driver_number, lap_number)) FROM f1_marts.fct_laps
+UNION ALL SELECT "fct_pit_stops", COUNT(*), COUNT(DISTINCT FORMAT("%d-%d-%t", session_key, driver_number, pit_entry_at)) FROM f1_marts.fct_pit_stops
+UNION ALL SELECT "fct_stints", COUNT(*), COUNT(DISTINCT FORMAT("%d-%d-%d", session_key, driver_number, stint_number)) FROM f1_marts.fct_stints
+UNION ALL SELECT "mart_stint_degradation", COUNT(*), COUNT(DISTINCT FORMAT("%d-%d-%d", session_key, driver_number, stint_number)) FROM f1_marts.mart_stint_degradation
+ORDER BY mart'
+
+# Use case: the stints with the largest degradation in the Bahrain Grand Prix 2024
+bq query --project_id="$GCP_PROJECT_ID" --use_legacy_sql=false '
+SELECT d.name_acronym AS driver, m.stint_number, m.compound, m.laps_used, m.slow_laps,
+  ROUND(m.degradation_s_per_lap, 3) AS degradation_s_per_lap
+FROM f1_marts.mart_stint_degradation AS m
+JOIN f1_marts.dim_drivers AS d USING (session_key, driver_number)
+WHERE m.session_key = 9472
+ORDER BY m.degradation_s_per_lap DESC
+LIMIT 3'
+```
+
+Expected, as of 2026-12-08 (OpenF1 can change its data):
+
+| Mart | Season 2024 loaded (30 sessions) | Only session 9472 ³ |
+|------|---------------------------------:|--------------------:|
+| `dim_circuits` | 24 | 1 |
+| `dim_drivers` | 599 | 20 |
+| `dim_sessions` | 30 | 1 |
+| `fct_laps` | 29052 | 1129 |
+| `fct_pit_stops` | 865 | 43 |
+| `fct_stints` | 1469 | 63 |
+| `mart_stint_degradation` | 968 | 48 |
+
+The second query returns `SAR 4 SOFT 14 0 0.176`, `RIC 3 SOFT 20 0 0.123` and `BOT 2 HARD 16 0 0.099`, the same slopes as the midterm query in [docs/queries/](docs/queries/degradation_per_stint.sql).
+
+³ The rows of that session in the full build; a build over only this session was not run.
+
+> **Read the degradation mart with care.** The slopes are not corrected for fuel load, which makes them too low, and safety car laps can dominate them. Filter on `slow_laps = 0` before comparing stints.
+
 ---
 
 ## Orchestration
@@ -879,6 +952,7 @@ The details and the reasons are in the "Known limits" of each entry in [docs/dec
 - Laps without a stint have no compound or tyre age (0.21 % of the laps of 2024, reported per session); nothing is guessed. Only 2024 was checked for the data patterns.
 - `tyre_age_laps` is not on the same scale in all sessions: with a shared boundary lap the out lap has age 1, otherwise 0 (one lap, only for the first lap of each stint after the first). The "earliest stint" rule was verified against `/pit` for one session only.
 - Lap times are not corrected for fuel load or traffic, so averages by tyre age mix these effects and degradation slopes are understated.
+- The four points above describe the local view. For the cloud marts (details in [decisions.md](docs/decisions.md), F4): OpenF1 only, so there is no Jolpica data, no id mapping and no undercut mart; no dbt tests yet; sessions whose load has not finished are visible; pit lane times include red flag waiting time; `mart_stint_degradation` is not fuel-corrected (use `slow_laps = 0`).
 
 **Orchestration and security**
 - Kestra starts the ingestion containers through `/var/run/docker.sock`. A root process with that socket controls the host's Docker, which is in effect root on the host. Mitigations: the UI and the database ports are bound to `127.0.0.1`, the UI needs a login, and only `flows/` is mounted (read-only). Not done: a socket proxy, rootless Docker.
