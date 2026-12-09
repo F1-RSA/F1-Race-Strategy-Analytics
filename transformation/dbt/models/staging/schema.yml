@@ -1,0 +1,31 @@
+version: 2
+
+# Keys of the raw records. Tested here and not only on the marts, because BigQuery enforces no keys
+# and fct_pit_stops keeps one row per key (qualify), which would hide a duplicate in the source.
+models:
+  - name: stg_openf1__sessions
+    columns:
+      - name: session_key
+        data_tests:
+          - unique
+          - not_null
+  - name: stg_openf1__drivers
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number"]
+  - name: stg_openf1__laps
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "lap_number"]
+  - name: stg_openf1__stints
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number"]
+  - name: stg_openf1__pit
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "pit_entry_at"]

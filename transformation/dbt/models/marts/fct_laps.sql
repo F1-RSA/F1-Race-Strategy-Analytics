@@ -1,3 +1,15 @@
+-- Physical design (F5): partitioned by season, because the analysis compares within a season and
+-- every season added makes a season filter skip more. Clustered by session_key and driver_number,
+-- the usual filters and join keys. One season is only a few MB, so the gain is small today.
+{{ config(
+    partition_by={
+        "field": "season",
+        "data_type": "int64",
+        "range": {"start": 2023, "end": 2040, "interval": 1}
+    },
+    cluster_by=["session_key", "driver_number"]
+) }}
+
 -- Grain: one row per lap of a driver (session_key, driver_number, lap_number), exactly the rows of
 -- the raw laps. /laps has no compound, so each lap is looked up in the stints by lap range.
 --

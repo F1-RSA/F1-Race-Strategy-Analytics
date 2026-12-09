@@ -1,19 +1,29 @@
 version: 2
 
-# Grain and columns of every mart. No tests yet: uniqueness, relationships and accepted values are
-# part of F5.
+# Grain, columns and data tests of every mart (F5).
 
 models:
   - name: dim_sessions
     description: "Dimension. Grain: one row per session (session_key). Races and Sprints as loaded."
     columns:
       - name: session_key
+        data_tests:
+          - unique
+          - not_null
         description: OpenF1 session id. Key.
       - name: season
+        data_tests:
+          - not_null
         description: Year, from the object path of the raw zone.
       - name: meeting_key
         description: OpenF1 id of the race weekend.
       - name: circuit_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_circuits')
+                field: circuit_key
         description: Joins dim_circuits.
       - name: session_type
         description: As sent by OpenF1; Sprints have the type Race.
@@ -29,6 +39,10 @@ models:
         description: As sent by OpenF1.
 
   - name: dim_drivers
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number"]
     description: >
       Dimension. Grain: one row per driver in a session (session_key, driver_number). Not one row per
       car number, because numbers are reused across seasons and a driver's team can change between
@@ -36,8 +50,16 @@ models:
       group by full_name.
     columns:
       - name: session_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_sessions')
+                field: session_key
         description: Key, part 1.
       - name: driver_number
+        data_tests:
+          - not_null
         description: Car number. Key, part 2.
       - name: season
         description: Year.
@@ -66,6 +88,9 @@ models:
       sessions. The latest session per circuit wins, so the current name is shown.
     columns:
       - name: circuit_key
+        data_tests:
+          - unique
+          - not_null
         description: OpenF1 circuit id. Key.
       - name: circuit_name
         description: OpenF1 circuit_short_name.
@@ -79,43 +104,114 @@ models:
         description: Country.
 
   - name: fct_stints
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number"]
+            to: ref('dim_drivers')
+            to_columns: ["session_key", "driver_number"]
     description: >
       Fact. Grain: one row per tyre stint of a driver (session_key, driver_number, stint_number), as
       OpenF1 defines it; a stint can also start after a pit lane pass without a tyre change.
     columns:
       - name: session_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_sessions')
+                field: session_key
         description: Key, part 1.
       - name: driver_number
+        data_tests:
+          - not_null
         description: Key, part 2.
       - name: stint_number
+        data_tests:
+          - not_null
         description: Counts from 1 per driver and session. Key, part 3.
       - name: season
         description: Year.
       - name: meeting_key
         description: Race weekend.
       - name: compound
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: SOFT, MEDIUM, HARD, INTERMEDIATE, WET or UNKNOWN, as sent.
       - name: lap_start
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 1
+                max_value: 100
         description: First lap.
       - name: lap_end
         description: Last lap.
       - name: stint_length_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+                max_value: 100
         description: >
           lap_end - lap_start + 1. Can be 0 (tyres changed under a red flag on lap 1), and stints
           that share a lap both count it.
       - name: tyre_age_at_start_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+          - in_range:
+              arguments:
+                max_value: 60
+              config:
+                severity: warn
         description: Laps on the tyre before the stint.
 
   - name: fct_pit_stops
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "pit_entry_at"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number"]
+            to: ref('dim_drivers')
+            to_columns: ["session_key", "driver_number"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number_in"]
+            to: ref('fct_stints')
+            to_columns: ["session_key", "driver_number", "stint_number"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number_out"]
+            to: ref('fct_stints')
+            to_columns: ["session_key", "driver_number", "stint_number"]
     description: >
       Fact. Grain: one row per pit lane entry (session_key, driver_number, pit_entry_at). Not every
       entry is a tyre change.
     columns:
       - name: session_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_sessions')
+                field: session_key
         description: Key, part 1.
       - name: driver_number
+        data_tests:
+          - not_null
         description: Key, part 2.
       - name: pit_entry_at
+        data_tests:
+          - not_null
         description: Entry into the pit lane (UTC). Key, part 3.
       - name: season
         description: Year.
@@ -124,19 +220,40 @@ models:
       - name: lap_number
         description: Lap of the entry (the in-lap).
       - name: pit_lane_duration_s
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+          - in_range:
+              arguments:
+                max_value: 120
+              config:
+                severity: warn
         description: >
           Seconds in the pit lane, as sent (lane_duration, else the deprecated pit_duration).
           Includes red flag waiting time; filter long values (for example over 120 s) before
           averaging.
       - name: stop_duration_s
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
         description: Seconds stationary; often NULL.
       - name: stint_number_in
         description: Stint driven on the way in.
       - name: stint_number_out
         description: Next stint, if it starts on the pit lap or the lap after; else NULL.
       - name: compound_in
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: Compound of stint_number_in.
       - name: compound_out
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: Compound of stint_number_out.
       - name: is_same_tyre_set
         description: >
@@ -144,17 +261,47 @@ models:
           (drive-through, pass behind a safety car). NULL if it cannot be told.
 
   - name: fct_laps
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "lap_number"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number"]
+            to: ref('dim_drivers')
+            to_columns: ["session_key", "driver_number"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number"]
+            to: ref('fct_stints')
+            to_columns: ["session_key", "driver_number", "stint_number"]
     description: >
       Fact. Grain: one row per lap of a driver (session_key, driver_number, lap_number), exactly the
       rows of the raw laps. Compound and tyre age come from the stints.
     columns:
       - name: session_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_sessions')
+                field: session_key
         description: Key, part 1.
       - name: driver_number
+        data_tests:
+          - not_null
         description: Key, part 2.
       - name: lap_number
+        data_tests:
+          - not_null
+          - in_range:
+              arguments:
+                min_value: 1
+                max_value: 100
         description: Counts from 1. Key, part 3.
       - name: season
+        data_tests:
+          - not_null
         description: Year.
       - name: meeting_key
         description: Race weekend.
@@ -163,6 +310,18 @@ models:
       - name: lap_started_at
         description: Start of the lap (UTC); can be NULL.
       - name: lap_duration_s
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 40
+          - in_range:
+              arguments:
+                max_value: 300
+              config:
+                severity: warn
+          - not_null:
+              config:
+                severity: warn
         description: Lap time in seconds; NULL if OpenF1 has none.
       - name: has_lap_time
         description: lap_duration_s is present.
@@ -171,10 +330,27 @@ models:
       - name: is_in_lap
         description: The pit data has an entry for this driver and lap number.
       - name: stint_number
+        data_tests:
+          - not_null:
+              config:
+                severity: warn
         description: Stint the lap was assigned to; NULL if none covers it.
       - name: compound
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET", "UNKNOWN"]
         description: Compound of that stint; NULL if none.
       - name: tyre_age_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
+          - in_range:
+              arguments:
+                max_value: 100
+              config:
+                severity: warn
         description: Tyre age at start of the stint plus laps since lap_start.
       - name: is_stint_corrected
         description: >
@@ -182,16 +358,31 @@ models:
           started on the in-lap).
 
   - name: mart_stint_degradation
+    data_tests:
+      - unique_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number"]
+      - relationships_combination:
+          arguments:
+            columns: ["session_key", "driver_number", "stint_number"]
+            to: ref('fct_stints')
+            to_columns: ["session_key", "driver_number", "stint_number"]
     description: >
       Use-case mart. Grain: one row per stint with at least var degradation_min_laps (12) usable
       laps (session_key, driver_number, stint_number). Usable: has a lap time, not a pit-out lap, not
       an in-lap, dry compound, known tyre age. NOT corrected for fuel load; filter on slow_laps = 0.
     columns:
       - name: session_key
+        data_tests:
+          - not_null
         description: Key, part 1.
       - name: driver_number
+        data_tests:
+          - not_null
         description: Key, part 2.
       - name: stint_number
+        data_tests:
+          - not_null
         description: Key, part 3.
       - name: season
         description: Year.
@@ -200,10 +391,22 @@ models:
       - name: circuit_key
         description: Joins dim_circuits.
       - name: compound
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ["SOFT", "MEDIUM", "HARD"]
         description: SOFT, MEDIUM or HARD.
       - name: laps_used
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 12
         description: Usable laps that enter the slope.
       - name: slow_laps
+        data_tests:
+          - in_range:
+              arguments:
+                min_value: 0
         description: >
           Heuristic: how many of laps_used are more than var degradation_slow_lap_threshold (15 %)
           slower than the session median. Race control data is not loaded, so safety car laps cannot
