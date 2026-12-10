@@ -36,13 +36,32 @@
 
 ---
 
-## Architecture v0.2
+## Architecture v1.0 (final)
 
-![Architecture v0.2](docs/f1_pipeline_arch_v02.svg)
+![Architecture v1.0](docs/f1_pipeline_arch_v10.svg)
 
-[`docs/f1_pipeline_arch_v02.svg`](docs/f1_pipeline_arch_v02.svg) shows what runs at the midterm (solid) and what is planned for the final milestone (dashed). The pitch version stays in [`docs/f1_pipeline_arch_v01.svg`](docs/f1_pipeline_arch_v01.svg).
+[`docs/f1_pipeline_arch_v10.svg`](docs/f1_pipeline_arch_v10.svg) shows the pipeline as it runs at the final submission. Everything in it is implemented and was run (see the verification in [docs/decisions.md](docs/decisions.md), F6 and F7). There are two paths that share the ingestion image and Kestra:
 
-### Changes since v0.1
+- **Local path (midterm):** OpenF1 and Jolpica into PostgreSQL (`raw`, `core`, `meta`), flow `f1_weekly_ingestion`, Monday 06:00 UTC.
+- **Cloud path (final):** OpenF1 into the GCS raw zone, read by external tables in `f1_raw`, built by dbt into typed views in `f1_staging` and the marts in `f1_marts`, flow `f1_cloud_pipeline`, Monday 07:00 UTC. All cloud resources are created by Terraform; the pipeline runs as the service account `f1-pipeline` with a key file that is mounted read-only into each task container.
+
+The earlier versions stay in `docs/`: [v0.1](docs/f1_pipeline_arch_v01.svg) (pitch) and [v0.2](docs/f1_pipeline_arch_v02.svg) (midterm).
+
+### Changes since v0.2
+
+Every row comes from an entry in [docs/decisions.md](docs/decisions.md).
+
+| Change | Why | Decided in |
+|--------|-----|------------|
+| Terraform creates the APIs, the bucket `<project>-f1-raw`, the datasets `f1_raw`, `f1_staging`, `f1_marts`, the external tables and the service account `f1-pipeline` (objects of the bucket, data editor on the three datasets, only `bigquery.jobUser` at project level) | Reproducible, removable with `terraform destroy`, least privilege | F1, F3 |
+| `--target cloud` writes one NDJSON object per session and endpoint under Hive paths (`season=`, `session_key=`) and a marker object last; the marker is the watermark | No PostgreSQL in the cloud path; a session without a marker is loaded again, so a killed run is repaired by the next one | F2 |
+| The raw layer in BigQuery is five external tables with explicit schemas and Hive partitions, not native tables | New data is queryable without a load step; a filter on `season`/`session_key` reads only the matching objects | F3 |
+| "BigQuery + dbt" became a dbt project with five staging views and seven marts (three dimensions, three facts, `mart_stint_degradation`) | Typed, tested tables for the use case; `fct_laps` keeps the overlap rule of M6 and adds a rule for in-laps | F4 |
+| `fct_laps` is partitioned by `season` and clustered by `session_key`, `driver_number`; 68 dbt data tests, error for wrong results, warn for known source gaps | The table grows by season; a failing test stops the dependent models | F5 |
+| A second Kestra flow `f1_cloud_pipeline` runs the cloud ingestion and then `dbt build` in the new image `f1-dbt:local` | One scheduled, retried run from the API to the marts; dbt runs only after a successful load | F6 |
+| Jolpica stays on the local path; there is no mapping between OpenF1 and Jolpica ids | The use case (tyre degradation) needs OpenF1 only; documented as a limitation | F4 |
+
+### Changes from v0.1 to v0.2
 
 Every row comes from an entry in [docs/decisions.md](docs/decisions.md).
 
@@ -59,7 +78,7 @@ Every row comes from an entry in [docs/decisions.md](docs/decisions.md).
 | `--target cloud` was only a placeholder | The cloud sink belongs to the final milestone; it is implemented in F2, see [Cloud ingestion](#cloud-ingestion) | M4, F2 |
 | GitHub Actions workflow runs ruff, the offline tests and the integration tests against a PostgreSQL service | Every push is checked the same way as on a laptop | M8 |
 
-Unchanged from v0.1: Cloud Storage as the data lake, BigQuery with dbt for the curated tables, Terraform and the analytics layer. None of them exists in the repository yet.
+Unchanged from v0.1 to v0.2: Cloud Storage as the data lake, BigQuery with dbt for the curated tables, Terraform and the analytics layer. They were built for the final milestone (see "Changes since v0.2" above).
 
 ---
 
@@ -127,6 +146,7 @@ F1-Race-Strategy-Analytics/
 │   ├── decisions.md                  # Decision log per work package
 │   ├── f1_pipeline_arch_v01.svg      # Architecture v0.1 (pitch)
 │   ├── f1_pipeline_arch_v02.svg      # Architecture v0.2 (midterm)
+│   ├── f1_pipeline_arch_v10.svg      # Architecture v1.0 (final)
 │   ├── kestra_run_success.png        # Screenshot of a successful Kestra run
 │   └── sample_data/                  # Raw API sample responses (CSV)
 ├── flows/                      # Kestra flows, loaded automatically at startup
@@ -797,7 +817,16 @@ Expected warnings for 2024 (measured on 2026-12-10). They are known properties o
 bash docs/queries/partitioning_bytes.sh
 ```
 
-The measured values are not recorded yet. With one season of a few MB, little or no saving is expected ([decisions.md](docs/decisions.md), F5).
+Measured on 2026-12-10 (season 2024, `fct_laps` 29052 rows, 2.65 MB; same queries through the BigQuery client of the dbt image, because `bq` was not installed):
+
+| Filter | Bytes processed, unpartitioned copy | Bytes processed, `fct_laps` | Bytes billed (both) |
+|--------|------------------------------------:|----------------------------:|--------------------:|
+| none | 231616 | 231616 | 10485760 |
+| `season = 2024` | 464032 | 464032 | 10485760 |
+| `+ session_key = 9472` | 696448 | 695104 | 10485760 |
+| `+ driver_number = 1` | 928864 | 927072 | 10485760 |
+
+With one season there is one partition, so the season filter cannot skip anything, and the table is far too small for clustering to skip blocks (about 1.3 KB less). Every query is billed at the minimum of 10 MB. The design pays off only with more seasons and more data ([decisions.md](docs/decisions.md), F5).
 
 > **Read the degradation mart with care.** The slopes are not corrected for fuel load, which makes them too low, and safety car laps can dominate them. Filter on `slow_laps = 0` before comparing stints.
 
@@ -1064,7 +1093,7 @@ docker compose up -d --build
 | 7 | Midterm defence | Q&A | 29.10. |
 | 8–10 | Cloud build | Terraform · GCS upload · BigQuery schema | done (F1 to F3) |
 | 11–12 | Transformation | dbt models · DQ checks · partitioning decisions | done (F4, F5) |
-| 13 | Final submission | End-to-end orchestration · full pipeline test · documentation · known limitations | F6 done; F7 clean-clone test done (Windows), final architecture open; submission 10.12., 20:00 |
+| 13 | Final submission | End-to-end orchestration · full pipeline test · documentation · known limitations | F6 done; F7 done (architecture v1.0, clean-clone test on Windows, partitioning measured); submission 10.12., 20:00 |
 | 14 | Final defence | Q&A | 17.12. |
 
 ---
@@ -1110,8 +1139,8 @@ The details and the reasons are in the "Known limits" of each entry in [docs/dec
 - `db/init/` runs only on an empty volume and there is no migration tool: a schema change needs `docker compose down -v` (which deletes the data).
 - The containers have fixed names, so only one copy of the stack runs per host.
 - The integration tests need a PostgreSQL server (the compose database locally, a service in CI).
-- Tested on macOS with Docker Desktop only. Linux and Windows are documented but untested by us; the first start pulls about 4 GB.
+- Tested on macOS with Docker Desktop and, from a fresh clone, on Windows 11 with Docker Desktop and Git Bash (F7; the key path needs the Windows form in Troubleshooting). Linux is documented but untested by us; the first start pulls about 4 GB.
 
 ---
 
-*Architecture v0.2 – 22.10.2026 (midterm) | Subject to revision for the final milestone*
+*Architecture v1.0 – 10.12.2026 (final submission)*
