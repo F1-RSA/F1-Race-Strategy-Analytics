@@ -61,6 +61,12 @@ services:
       ENV_POSTGRES_USER: ${POSTGRES_USER}
       ENV_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       ENV_POSTGRES_DB: ${POSTGRES_DB}
+      # Cloud flow (flows/f1_cloud_pipeline.yml). Empty when the cloud part is not set up, so the
+      # stack still starts. ENV_GCP_KEY_FILE is the HOST path of the key: the Docker daemon resolves
+      # the mount of the containers Kestra starts, so the key is never mounted into Kestra itself.
+      ENV_GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+      ENV_GCS_BUCKET_NAME: ${GCS_BUCKET_NAME:-}
+      ENV_GCP_KEY_FILE: ${GCP_KEY_FILE:-}
       KESTRA_CONFIGURATION: |
         datasources:
           postgres:
@@ -82,6 +88,13 @@ services:
             local:
               basePath: /app/storage
           url: http://localhost:${KESTRA_PORT:-8080}/
+          plugins:
+            configurations:
+              # Docker volume mounts of flow tasks are off by default. The cloud flow mounts the
+              # service-account key read-only into each task container.
+              - type: io.kestra.plugin.scripts.runner.docker.Docker
+                values:
+                  volume-enabled: true
     depends_on:
       kestra_db:
         condition: service_healthy
@@ -108,6 +121,19 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - f1_network
+
+  dbt:
+    build: ./transformation/dbt
+    # Fixed name: Kestra starts containers from this image (flows/f1_cloud_pipeline.yml).
+    image: f1-dbt:local
+    container_name: f1_dbt
+    restart: unless-stopped
+    environment:
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+      # Fixed path inside the container; the key file is mounted per run, as for ingestion.
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp-key.json
     networks:
       - f1_network
 
