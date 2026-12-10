@@ -1,0 +1,46 @@
+id: f1_cloud_pipeline
+namespace: f1rsa
+
+description: |
+  Cloud pipeline: OpenF1 sessions into the GCS raw zone (--target cloud).
+  Reruns are safe: a session with a marker in the bucket is skipped, and objects are overwritten whole.
+
+inputs:
+  - id: season
+    type: INT
+    required: true
+    defaults: 2024
+    description: Season to load.
+  - id: mode
+    type: SELECT
+    values: [incremental, full]
+    defaults: incremental
+    description: incremental skips sessions that have a marker in the bucket; full rewrites everything selected.
+
+tasks:
+  - id: ingest_cloud
+    type: io.kestra.plugin.docker.cli.Run
+    # Built by docker compose and never pushed to a registry, so it must not be pulled.
+    containerImage: f1-ingestion:local
+    pullPolicy: NEVER
+    # No PostgreSQL and no compose network: the cloud target only needs the internet.
+    env:
+      GCP_PROJECT_ID: "{{ envs.gcp_project_id }}"
+      GCS_BUCKET_NAME: "{{ envs.gcs_bucket_name }}"
+      # Fixed path inside the container; the key itself is mounted below. The compose service sets
+      # the same variable, but a container that Kestra starts does not inherit it.
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp-key.json
+    # The left side is a path on the HOST (the Docker daemon resolves it, not Kestra), absolute,
+    # from GCP_KEY_FILE in .env. Needs volume-enabled in the Kestra configuration (docker-compose.yml).
+    volumes:
+      - "{{ envs.gcp_key_file }}:/run/secrets/gcp-key.json:ro"
+    commands:
+      - python
+      - -m
+      - f1_ingest.cli
+      - --season
+      - "{{ inputs.season }}"
+      - --mode
+      - "{{ inputs.mode }}"
+      - --target
+      - cloud
