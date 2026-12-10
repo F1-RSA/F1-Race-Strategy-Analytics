@@ -190,3 +190,26 @@ One entry per work package. Purpose: explain every design choice without notes
   | README section "Cloud pipeline" run literally from a new shell | `12gCqVKIwDOXDC6rD584ni`, `4dKdwAVxDX3YRmyH5xBsUd`, `15R4VocrZtB2HfSKtJmmj1` | as documented: `SUCCESS`; with `demo_fail.sql` `FAILED` (`ingest_cloud` `SUCCESS`, `dbt_build` `FAILED`); after removing it and rebuilding `SUCCESS` |
 
   The test cron and `demo_fail.sql` were removed before the commit. These runs also execute the F5 tests and the partitioned `fct_laps` against BigQuery for the first time: the result is the `PASS=75 WARN=5 ERROR=0` that F5 had derived without a run.
+
+### F7 · Clean-clone test on Windows (2026-12-10)
+
+- **Decision:** The pipeline was run from a fresh clone, following the README literally, on a second machine with another operating system: Windows 11, Docker Desktop 29.10.1 (WSL 2), Git Bash, no Python, `gcloud` or Terraform on the host. Everything ran in the containers. The `.env` was created from `.env.example` with the values of the project `f1-rsa`, and the key of `f1-pipeline` was created in the Cloud Console (no `gcloud`). Two Windows-specific steps were needed and are now in the README (Troubleshooting) and in `.env.example`: `GCP_KEY_FILE` in the form `/run/desktop/mnt/host/c/...`, and `MSYS_NO_PATHCONV=1` before `docker compose run -v ...` in Git Bash. The final architecture diagram (the other half of F7) is not part of this entry.
+- **Alternatives:**
+  - *Key path `C:/Users/...`:* works for the `docker` CLI, which translates Windows paths, but not for Kestra, which hands the volume string to the daemon unchanged; the colon after the drive letter makes `Bind.parse` fail.
+  - *A WSL shell instead of Git Bash:* would avoid the path rewriting of Git Bash, but the key would still have to be given as a Linux path; not tried.
+  - *Copying the key into the Docker Desktop VM or into a volume:* a second copy of a secret; rejected.
+- **Failure and rerun behaviour:** With the `C:/` path the flow fails in `ingest_cloud` before any container starts, is retried as configured and nothing is written to the bucket (execution `3potWUmhTPNtk5I2wGkyaN`, killed during the retries). After changing `.env` the stack must be recreated with `docker compose up -d`. Reruns behaved as documented in F2, F5 and F6.
+- **Known limits:**
+  - The bucket and BigQuery already held the season 2024, so this was a fresh clone, not a fresh Google Cloud project or an empty bucket; Terraform was not run.
+  - Not run on Windows: the Jolpica load, the host tests (`pytest`, `ruff`), `docs/queries/partitioning_bytes.sh` (needs `bq`) and the local Kestra flow.
+  - `tyre_age_sum` in step 7 of the quick path was 10958 instead of 10943; all other counts were equal. Probably a correction by OpenF1 (the README notes that counts can change); not checked lap by lap.
+- **Verification (2026-12-10, Windows 11, Docker Desktop, Kestra 2.0.7, project `f1-rsa`):**
+
+  | Check | Result |
+  |-------|--------|
+  | `docker compose up -d --build` | five containers up, both databases `healthy` |
+  | Quick path steps 5 to 8 | `db reachable`, all tables; `1 loaded`; 1 / 20 / 1129 / 63 / 43 rows; `laps_enriched` 1129; five `success` rows; rerun `0 loaded, 1 already loaded` |
+  | `dbt build` in the container (`docker compose run`) | `PASS=75 WARN=5 ERROR=0 SKIP=0 TOTAL=80`, the five warnings with the documented row counts |
+  | Cloud ingestion `--meeting-limit 1 --target cloud` | `0 loaded, 1 already loaded`; laps object 627120 bytes, `application/x-ndjson`; marker counts 1 / 20 / 1129 / 63 / 43 |
+  | Cloud flow with `GCP_KEY_FILE=C:/Users/...` | `3potWUmhTPNtk5I2wGkyaN`: `ingest_cloud` fails with `Error parsing Bind` |
+  | Cloud flow with `/run/desktop/mnt/host/c/...` | `7PpsapLLfHHtMwnOAPm2Jy`: `SUCCESS`, `0 loaded, 30 already loaded`, `PASS=75 WARN=5 ERROR=0` |

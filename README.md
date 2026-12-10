@@ -159,7 +159,7 @@ F1-Race-Strategy-Analytics/
 - Python 3.11+ only to run the lint and tests on the host (if `python3 --version` is older, use `python3.11`).
 - Terraform and a Google Cloud project are needed only for the cloud part ([Cloud infrastructure](#cloud-infrastructure-terraform)), not for the local path.
 
-The commands were run on macOS with Docker Desktop. Linux and Windows are described in [Troubleshooting](#troubleshooting) but not tested by us.
+The commands were run on macOS with Docker Desktop. The quick path, the cloud ingestion and the cloud flow were also run from a fresh clone on Windows 11 with Docker Desktop and Git Bash; two Windows-specific steps are in [Troubleshooting](#windows-the-key-path-in-gcp_key_file--reproduced). Linux is described there but not tested by us.
 
 ### Quick path: one race weekend in about 10 minutes
 
@@ -576,6 +576,8 @@ GCS_BUCKET_NAME=<project-id>-f1-raw        # terraform output -raw bucket_name
 GCP_KEY_FILE=/home/you/.config/f1-rsa/f1-pipeline-key.json   # absolute host path
 ```
 
+On Windows use `/run/desktop/mnt/host/c/Users/you/...` instead of `C:/Users/you/...`, see [Troubleshooting](#windows-the-key-path-in-gcp_key_file--reproduced).
+
 How the key reaches the code: the Google client reads `GOOGLE_APPLICATION_CREDENTIALS`. In the container that variable is fixed to `/run/secrets/gcp-key.json` by `docker-compose.yml`, and the key file is mounted read-only for one run (`-v`). `GCP_KEY_FILE` is a host path and is only used for that mount. Nothing is baked into the image, nothing is in a flow file, and the CLI never logs the key.
 
 Why a key file, and what it does not protect: see [decisions.md](docs/decisions.md) (F2). In short, the key works until it is deleted, so keep it out of every repository and chat and delete it when you are done: `gcloud iam service-accounts keys list --iam-account <email>` and `keys delete <KEY_ID>`.
@@ -976,9 +978,27 @@ Symptom: `Conflict. The container name "/f1_postgres" is already in use by conta
 - **Kestra needs the Docker socket** (`/var/run/docker.sock`, see `docker-compose.yml`) to start the ingestion containers. A flow task that fails with `Cannot connect to the Docker daemon` or `permission denied` means the socket is missing or not usable by the Kestra container (it runs as root).
   - *macOS:* in Docker Desktop, Settings > Advanced, enable "Allow the default Docker socket to be used" (the path `/var/run/docker.sock` must exist).
   - *Linux:* the socket is usually `root:docker`; running `docker` on the host as a normal user needs `sudo usermod -aG docker $USER` and a new login. With rootless Docker or Podman the socket is elsewhere (for example `$XDG_RUNTIME_DIR/docker.sock`): change the left side of the socket volume of the `kestra` service accordingly.
-  - *Windows:* use Docker Desktop with the WSL 2 backend and run the commands in a WSL shell (or Git Bash). The `/var/run/docker.sock` volume is provided by Docker Desktop. Untested by us.
+  - *Windows:* use Docker Desktop with the WSL 2 backend and run the commands in a WSL shell (or Git Bash). The `/var/run/docker.sock` volume is provided by Docker Desktop. Run on Windows 11 with Git Bash (F7); the key path needs the form described in the next entry.
   - Without the socket the quick path above (CLI through `docker compose exec`) still works; only the Kestra flow does not.
 - The socket gives Kestra control of the host's Docker; see the limitations below and `docs/decisions.md` (M7).
+
+### Windows: the key path in `GCP_KEY_FILE` — *reproduced*
+
+Symptom: the Kestra task `ingest_cloud` fails (and is retried) with `java.lang.IllegalArgumentException: Error parsing Bind 'C:/Users/you/.config/f1-rsa/f1-pipeline-key.json:/run/secrets/gcp-key.json:ro'`. Kestra hands the volume string straight to the Docker daemon, and the colon after the drive letter breaks it. The `docker` CLI translates Windows paths, Kestra does not.
+
+Fix: in `.env`, give the key path in the form under which Docker Desktop sees the Windows drives, then recreate the stack with `docker compose up -d` (a restart is not enough):
+
+```bash
+GCP_KEY_FILE=/run/desktop/mnt/host/c/Users/you/.config/f1-rsa/f1-pipeline-key.json
+```
+
+The same value works for the `docker compose run -v "$GCP_KEY_FILE:..."` commands of this guide. In **Git Bash**, prefix them with `MSYS_NO_PATHCONV=1`; otherwise Git Bash rewrites `/run/...` into a Windows path and Docker stops with `mkdir C:\Program Files\Git\run: Access is denied`:
+
+```bash
+MSYS_NO_PATHCONV=1 docker compose run --rm --no-deps \
+  -v "$GCP_KEY_FILE:/run/secrets/gcp-key.json:ro" \
+  ingestion python -m f1_ingest.cli --season 2024 --meeting-limit 1 --target cloud
+```
 
 ### An API is not reachable, or answers 429 — *reproduced for the unreachable case*
 
@@ -1044,7 +1064,7 @@ docker compose up -d --build
 | 7 | Midterm defence | Q&A | 29.10. |
 | 8–10 | Cloud build | Terraform · GCS upload · BigQuery schema | done (F1 to F3) |
 | 11–12 | Transformation | dbt models · DQ checks · partitioning decisions | done (F4, F5) |
-| 13 | Final submission | End-to-end orchestration · full pipeline test · documentation · known limitations | F6 done; F7 (final architecture, clean-clone test) open; submission 10.12., 20:00 |
+| 13 | Final submission | End-to-end orchestration · full pipeline test · documentation · known limitations | F6 done; F7 clean-clone test done (Windows), final architecture open; submission 10.12., 20:00 |
 | 14 | Final defence | Q&A | 17.12. |
 
 ---
@@ -1081,7 +1101,7 @@ The details and the reasons are in the "Known limits" of each entry in [docs/dec
 - Kestra starts the ingestion containers through `/var/run/docker.sock`. A root process with that socket controls the host's Docker, which is in effect root on the host. Mitigations: the UI and the database ports are bound to `127.0.0.1`, the UI needs a login, and only `flows/` is mounted (read-only). Not done: a socket proxy, rootless Docker. Volume mounts of flow tasks are enabled (`volume-enabled`) for the key of the cloud flow.
 - The passwords in `.env.example` (database and Kestra login) are known local-development values and must not be used anywhere else.
 - The schedule starts every Monday 06:00 UTC with the year of that day as season, so a race weekend of the old season that finishes after the last Monday of December is picked up only by a manual run with that season. There is no alerting on failure; the failed run is visible in the Kestra UI.
-- Cloud flow (details in [decisions.md](docs/decisions.md), F6): a test that fails skips every model downstream, and those marts keep the content of the last green run; a test that fails on a mart comes after that mart was already replaced, so a red run does not mean "marts unchanged". One failed session fails the ingestion after its retries, and the marts are not refreshed in that run. The dbt project is copied into the image, so every change under `transformation/dbt/` needs `docker compose build dbt`. Without GCP configuration the stack starts and the local flow works, but the Monday run of the cloud flow fails. The scheduled run loads 2024 only; the season 2026 was never loaded or tested. Not verified: `session_key` in the cloud flow, whether Kestra repeats all missed schedules or only the last, and a run in a fresh Google Cloud project (F7).
+- Cloud flow (details in [decisions.md](docs/decisions.md), F6): a test that fails skips every model downstream, and those marts keep the content of the last green run; a test that fails on a mart comes after that mart was already replaced, so a red run does not mean "marts unchanged". One failed session fails the ingestion after its retries, and the marts are not refreshed in that run. The dbt project is copied into the image, so every change under `transformation/dbt/` needs `docker compose build dbt`. Without GCP configuration the stack starts and the local flow works, but the Monday run of the cloud flow fails. The scheduled run loads 2024 only; the season 2026 was never loaded or tested. Not verified: `session_key` in the cloud flow, whether Kestra repeats all missed schedules or only the last, and a run in a fresh Google Cloud project (the F7 clean-clone test used a fresh clone, not a fresh project).
 - The cloud flow mounts the service account key into its task containers from a host path; anyone who can edit a flow can mount other host paths in the same way (the same root-equivalent access as the Docker socket).
 - Flows are read at startup, so an edit needs `docker compose restart kestra`. The Kestra 2.x syntax differs from many online examples (see Troubleshooting). At startup Kestra logs that it "auto-installed" the `plugin-docker` artifact; the image already contains the plugin and the flow ran with that one, but we did not explain the message. Python logs go to stderr, so Kestra shows the CLI's INFO lines with level ERROR. Kestra also lists its own `tutorial` example flows.
 
