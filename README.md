@@ -14,7 +14,7 @@
 
 **Data product:** Curated BigQuery tables enabling queries such as:
 - Which tyre compound produces the least degradation per circuit?
-- Which team executed the most successful undercuts per season?
+- Which team executed the most successful undercuts per season? (planned, not built: see [Known limitations](#known-limitations-and-risks))
 - How does lap pace evolve across a stint by compound?
 
 ---
@@ -86,15 +86,15 @@ Unchanged from v0.1 to v0.2: Cloud Storage as the data lake, BigQuery with dbt f
 
 The marts in BigQuery (`f1_marts`), built by dbt from the OpenF1 data. All columns are described in [`transformation/dbt/models/marts/schema.yml`](transformation/dbt/models/marts/schema.yml); how to build them is in [Transformation with dbt](#transformation-with-dbt).
 
-| Table | Kind | One row represents | Key |
-|-------|------|--------------------|-----|
-| `fct_laps` | fact | One lap of one driver in one session, with compound and tyre age ¹ | `session_key`, `driver_number`, `lap_number` |
-| `fct_stints` | fact | One tyre stint of a driver, as OpenF1 defines it | `session_key`, `driver_number`, `stint_number` |
-| `fct_pit_stops` | fact | One pit lane entry (not always a tyre change), with the compound before and after ² | `session_key`, `driver_number`, `pit_entry_at` |
-| `dim_drivers` | dimension | One driver in one session (car numbers are reused, teams change) | `session_key`, `driver_number` |
-| `dim_circuits` | dimension | One circuit | `circuit_key` |
-| `dim_sessions` | dimension | One session (Race or Sprint) | `session_key` |
-| `mart_stint_degradation` | use case | One stint with at least 12 usable laps: lap time slope over tyre age | `session_key`, `driver_number`, `stint_number` |
+| Table | Kind | One row represents | Key | Supports |
+|-------|------|--------------------|-----|----------|
+| `fct_laps` | fact | One lap of one driver in one session, with compound and tyre age ¹ | `session_key`, `driver_number`, `lap_number` | Pace by compound and tyre age, lap time evolution across a stint |
+| `fct_stints` | fact | One tyre stint of a driver, as OpenF1 defines it | `session_key`, `driver_number`, `stint_number` | Stint lengths and compound choices per driver and race |
+| `fct_pit_stops` | fact | One pit lane entry (not always a tyre change), with the compound before and after ² | `session_key`, `driver_number`, `pit_entry_at` | Pit timing, pit lane time, compound change per stop |
+| `dim_drivers` | dimension | One driver in one session (car numbers are reused, teams change) | `session_key`, `driver_number` | Driver names, acronyms and teams for grouping and labels |
+| `dim_circuits` | dimension | One circuit | `circuit_key` | Comparison by circuit ("least degradation per circuit") |
+| `dim_sessions` | dimension | One session (Race or Sprint) | `session_key` | Filter by season, race weekend and session type |
+| `mart_stint_degradation` | use case | One stint with at least 12 usable laps: lap time slope over tyre age | `session_key`, `driver_number`, `stint_number` | Ready answer to the main question: degradation in s per lap by stint, compound, driver |
 
 > ¹ `compound` and `tyre_age_laps` are not present in the OpenF1 `/laps` endpoint. They are derived from `/stints` by lap range; if two stints cover a lap, the earlier one wins, and a lap with a pit entry takes the stint of the previous lap (see [decisions.md](docs/decisions.md), F4).
 >
