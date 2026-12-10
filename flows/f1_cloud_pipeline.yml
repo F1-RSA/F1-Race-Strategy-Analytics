@@ -4,20 +4,35 @@ namespace: f1rsa
 description: |
   Cloud pipeline: OpenF1 sessions into the GCS raw zone (--target cloud), then dbt build (models and
   tests) into BigQuery. A failed load, model or test fails the flow.
+  Manual run: choose a season (a session_key, if given, wins over the season).
   Reruns are safe: a session with a marker in the bucket is skipped, objects are overwritten whole,
   and dbt replaces every mart.
+
+# One run at a time: two runs would write the same objects and both run dbt over the same marts, and
+# the OpenF1 rate limit is per process. A second run waits instead of failing or being dropped.
+concurrency:
+  limit: 1
+  behavior: QUEUE
 
 inputs:
   - id: season
     type: INT
     required: true
     defaults: 2024
-    description: Season to load.
+    description: Season to load. Ignored when session_key is set.
+  - id: session_key
+    type: INT
+    required: false
+    description: Load only this OpenF1 session.
   - id: mode
     type: SELECT
     values: [incremental, full]
     defaults: incremental
     description: incremental skips sessions that have a marker in the bucket; full rewrites everything selected.
+  - id: meeting_limit
+    type: INT
+    required: false
+    description: Only the first N race weekends of the season (small test runs and backfills).
 
 tasks:
   - id: ingest_cloud
@@ -37,19 +52,27 @@ tasks:
     volumes:
       - "{{ envs.gcp_key_file }}:/run/secrets/gcp-key.json:ro"
     commands:
-      - python
-      - -m
-      - f1_ingest.cli
-      - --season
-      - "{{ inputs.season }}"
-      - --mode
-      - "{{ inputs.mode }}"
-      - --target
-      - cloud
+      - /bin/sh
+      - -c
+      - >-
+        python -m f1_ingest.cli
+        {{ inputs.session_key is not null ? '--session-key ' ~ inputs.session_key : '--season ' ~ inputs.season }}
+        --mode {{ inputs.mode }}
+        --target cloud
+        {{ (inputs.meeting_limit is not null and inputs.session_key is null) ? '--meeting-limit ' ~ inputs.meeting_limit : '' }}
+    # A failed attempt only repeats work that is safe to repeat: a session without a marker is
+    # loaded again and its objects are overwritten whole (F2).
+    retry:
+      type: exponential
+      interval: PT30S
+      maxInterval: PT5M
+      maxAttempts: 3
+      warningOnRetry: true
 
   # Only after the ingestion: the external tables also show sessions without a marker (F4), so dbt
   # must not run on a load that failed. Tasks run in order; a failed ingestion stops the flow here.
   # A failed model or error-severity test exits non-zero and fails the flow; warn-severity tests do not.
+  # No retry: a failed test or model fails the same way again.
   - id: dbt_build
     type: io.kestra.plugin.docker.cli.Run
     # Built by docker compose (transformation/dbt/Dockerfile), project and profile inside the image.
@@ -63,3 +86,15 @@ tasks:
     commands:
       - dbt
       - build
+
+triggers:
+  - id: monday_morning
+    type: io.kestra.plugin.core.trigger.Schedule
+    # One hour after the local flow (06:00): the OpenF1 rate limit is per process and Kestra's
+    # concurrency limit is per flow, so the two flows must not run at the same time.
+    cron: "0 7 * * 1"
+    timezone: UTC
+    # Fixed to 2024, the season the marts are checked with. For a live run of the current season use
+    # season: "{{ trigger.date | date('yyyy') }}" (as in f1_weekly_ingestion.yml).
+    inputs:
+      season: 2024
