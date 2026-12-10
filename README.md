@@ -98,7 +98,7 @@ The marts in BigQuery (`f1_marts`), built by dbt from the OpenF1 data. All colum
 ```
 F1-Race-Strategy-Analytics/
 ├── README.md
-├── docker-compose.yml          # PostgreSQL, Kestra (with its own database) and the ingestion image on one network
+├── docker-compose.yml          # PostgreSQL, Kestra (with its own database), the ingestion and dbt images on one network
 ├── .env.example                # All configuration; the defaults work unchanged
 ├── .gitignore
 ├── .github/workflows/ci.yml    # ruff, offline tests and integration tests on every push and pull request
@@ -129,16 +129,19 @@ F1-Race-Strategy-Analytics/
 │   ├── f1_pipeline_arch_v02.svg      # Architecture v0.2 (midterm)
 │   ├── kestra_run_success.png        # Screenshot of a successful Kestra run
 │   └── sample_data/                  # Raw API sample responses (CSV)
-├── flows/
-│   └── f1_weekly_ingestion.yml       # Kestra flow, loaded automatically at startup
+├── flows/                      # Kestra flows, loaded automatically at startup
+│   ├── f1_weekly_ingestion.yml       # Local pipeline: OpenF1 and Jolpica into PostgreSQL, transform
+│   └── f1_cloud_pipeline.yml         # Cloud pipeline: OpenF1 into GCS, then dbt build (F6)
 ├── terraform/                  # GCS bucket, BigQuery datasets, service account and its roles
 │   ├── external_tables.tf            # Raw layer: BigQuery external tables over the bucket (F3)
 │   ├── schemas/                      # One BigQuery schema per OpenF1 endpoint
 │   └── terraform.tfvars.example      # Copy to terraform.tfvars and set project_id
-├── transformation/dbt/         # Cloud transformation (F4): BigQuery staging views and marts
+├── transformation/dbt/         # Cloud transformation (F4, F5): BigQuery staging views, marts and tests
+│   ├── Dockerfile                    # Image f1-dbt:local with the project copied in, used by the cloud flow
 │   ├── dbt_project.yml, profiles.yml, requirements.txt
 │   ├── macros/                       # Dataset names are used without a prefix
-│   └── models/                       # sources.yml, staging/, marts/ (with schema.yml)
+│   ├── models/                       # sources.yml, staging/, marts/ (with schema.yml)
+│   └── tests/                        # Singular tests and the generic tests of our own (generic/)
 ├── sql/                        # Empty placeholder (the midterm SQL lives in ingestion/f1_ingest/sql/)
 └── img/                        # Logo and banner used in the README
 ```
@@ -150,7 +153,7 @@ F1-Race-Strategy-Analytics/
 ### Prerequisites
 
 - Docker with Docker Compose v2 (`docker compose version`), running. Docker Desktop on macOS and Windows, Docker Engine on Linux.
-- About 10 GB of free disk space: the Kestra image alone is about 4 GB (see [Troubleshooting](#troubleshooting) if Docker Desktop reports a read-only file system while pulling it).
+- About 10 GB of free disk space: the Kestra image alone is about 4 GB, the dbt image about 1 GB (see [Troubleshooting](#troubleshooting) if Docker Desktop reports a read-only file system while pulling it).
 - Internet access: Docker Hub and the two public APIs (OpenF1, Jolpica).
 - Free ports `5432` (PostgreSQL) and `8080` (Kestra UI) on `127.0.0.1`; both can be changed in `.env`.
 - Python 3.11+ only to run the lint and tests on the host (if `python3 --version` is older, use `python3.11`).
@@ -177,7 +180,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-Expected: `f1_postgres` and `f1_kestra_postgres` show `healthy`; `f1_kestra` and `f1_ingestion` show `Up` (Kestra has no health check; its UI needs another 30 to 60 seconds, see the Kestra path below).
+Expected: `f1_postgres` and `f1_kestra_postgres` show `healthy`; `f1_kestra`, `f1_ingestion` and `f1_dbt` show `Up` (`f1_dbt` is only used by the cloud flow and needs no configuration to start) (Kestra has no health check; its UI needs another 30 to 60 seconds, see the Kestra path below).
 
 ```bash
 # 5. Check the connection from inside the network and the schema created by db/init/
@@ -715,9 +718,9 @@ export DBT_PROJECT_DIR=transformation/dbt DBT_PROFILES_DIR=transformation/dbt
 ~/.venvs/f1-dbt/bin/dbt build
 ```
 
-Expected: `All checks passed!`, then 80 nodes (5 views, 7 tables, 68 data tests) with `ERROR=0`. For the season 2024, `PASS=75 WARN=5` is expected ⁴.
+Expected: `All checks passed!`, then 80 nodes (5 views, 7 tables, 68 data tests): `PASS=75 WARN=5 ERROR=0 SKIP=0` for the season 2024 ⁴.
 
-⁴ Derived from the OpenF1 data of 2024, not yet from a dbt run: see [Data quality tests](#data-quality-tests).
+⁴ Measured on 2026-12-10 three ways with the same result: on the host as above, in the dbt container (`docker compose run`) and in the Kestra flow ([Cloud pipeline](#cloud-pipeline-end-to-end-run-with-kestra)). The warnings are listed in [Data quality tests](#data-quality-tests).
 
 #### Verify
 
@@ -774,7 +777,15 @@ The second query returns `SAR 4 SOFT 14 0 0.176`, `RIC 3 SOFT 20 0 0.123` and `B
 | Implausible but known: lap time over 300 s, pit lane over 120 s (red flags) | `models/marts/schema.yml` | warn |
 | Known gaps: laps without a stint or without a time, drivers or sessions without laps | `models/marts/schema.yml`, `tests/` | warn |
 
-Expected warnings for 2024: 33 laps over 300 s, 100 laps without a time, 47 laps without a stint, 50 pit lane entries over 120 s, 1 driver without a lap.
+Expected warnings for 2024 (measured on 2026-12-10). They are known properties of the OpenF1 data, not errors of the pipeline, so they do not fail `dbt build` or the Kestra flow:
+
+| Test | Rows | Why |
+|------|-----:|-----|
+| `in_range_fct_pit_stops_pit_lane_duration_s__120` | 50 | Pit lane times include the waiting time under red flags (up to 2394 s, F4) |
+| `in_range_fct_laps_lap_duration_s__300` | 33 | Very slow laps, probably laps under red flag or suspension (not checked one by one) |
+| `not_null_fct_laps_lap_duration_s` | 100 | OpenF1 sends no lap time for these laps, about half of them lap 1 (M6) |
+| `not_null_fct_laps_stint_number` | 47 | Laps that no stint covers: stints without a lap range and retirement laps (M6, F4) |
+| `drivers_without_laps` | 1 | A driver listed for a session without a lap, probably a non-starter (not checked which) |
 
 #### Partitioning and clustering
 
@@ -792,9 +803,14 @@ The measured values are not recorded yet. With one season of a few MB, little or
 
 ## Orchestration
 
-Kestra runs the pipeline. The flow [`flows/f1_weekly_ingestion.yml`](flows/f1_weekly_ingestion.yml) is mounted into the Kestra container and loaded at startup (`server standalone --flow-path /app/flows`), so nothing is created by hand in the UI. Kestra keeps its own metadata in a separate Postgres (`kestra_db`); the F1 data stays in `db`.
+Kestra runs the pipeline with two flows, both in [`flows/`](flows/). The folder is mounted into the Kestra container and loaded at startup (`server standalone --flow-path /app/flows`), so nothing is created by hand in the UI. Kestra keeps its own metadata in a separate Postgres (`kestra_db`); the F1 data stays in `db`.
 
-Every run starts three one-shot containers from the ingestion image (`f1-ingestion:local`) on the compose network `f1_network`, so the host name `db` resolves:
+| Flow | What it does | Schedule |
+|------|--------------|----------|
+| `f1rsa.f1_weekly_ingestion` | Local pipeline (midterm): OpenF1 and Jolpica into PostgreSQL, then `core.laps_enriched` | Monday 06:00 UTC |
+| `f1rsa.f1_cloud_pipeline` | Cloud pipeline (final): OpenF1 into the GCS raw zone, then `dbt build` in BigQuery, see [Cloud pipeline](#cloud-pipeline-end-to-end-run-with-kestra) | Monday 07:00 UTC |
+
+Every run of the local flow starts three one-shot containers from the ingestion image (`f1-ingestion:local`) on the compose network `f1_network`, so the host name `db` resolves:
 
 1. `ingest_openf1`: `python -m f1_ingest.cli --season <season> --mode <mode> [--meeting-limit N]` (or `--session-key`).
 2. `ingest_jolpica`: `python -m f1_ingest.cli --source jolpica --season <season>` (skipped if `include_jolpica` is off).
@@ -805,7 +821,7 @@ Every run starts three one-shot containers from the ingestion image (`f1-ingesti
 | `season` | 2024 | Season to load (ignored if `session_key` is set) |
 | `session_key` | empty | Load only this OpenF1 session |
 | `mode` | `incremental` | `incremental` skips what is loaded, `full` reloads and overwrites |
-| `target` | `local` | Only `local` until the cloud flow (F6); the CLI itself supports `cloud` already |
+| `target` | `local` | Only `local`; the cloud target has its own flow, `f1_cloud_pipeline` |
 | `meeting_limit` | empty | Only the first N race weekends (small test runs, backfill) |
 | `include_jolpica` | on | Also load the Jolpica race results |
 
@@ -852,6 +868,85 @@ Expected on a fresh database after `season` = 2024 with `meeting_limit` = 1 (and
 
 **Changing the flow:** edit `flows/f1_weekly_ingestion.yml` and run `docker compose restart kestra`; flows are loaded at startup only. **Docker socket:** Kestra needs `/var/run/docker.sock` to start the ingestion containers, which gives it control of the host's Docker. That is acceptable for a local setup and is the reason the UI is bound to `127.0.0.1`; see `docs/decisions.md` (M7). Log lines from the CLI appear with level ERROR in Kestra because Python logs to stderr; the task state is what counts.
 
+### Cloud pipeline: end-to-end run with Kestra
+
+The flow [`flows/f1_cloud_pipeline.yml`](flows/f1_cloud_pipeline.yml) goes from the API to the marts in two tasks, each a one-shot container:
+
+1. `ingest_cloud` (image `f1-ingestion:local`): `python -m f1_ingest.cli --season <season> --mode <mode> --target cloud` (or `--session-key`, optionally `--meeting-limit`) writes the sessions to the raw zone, as in [Cloud ingestion](#cloud-ingestion).
+2. `dbt_build` (image `f1-dbt:local`): `dbt build` builds the staging views and marts and runs the 68 tests ([Transformation with dbt](#transformation-with-dbt)). It starts only if `ingest_cloud` succeeded, because the external tables also show a session whose load did not finish.
+
+| Input | Default | Meaning |
+|-------|---------|---------|
+| `season` | 2024 | Season to load (ignored if `session_key` is set) |
+| `session_key` | empty | Load only this OpenF1 session |
+| `mode` | `incremental` | `incremental` skips sessions that have a marker in the bucket, `full` rewrites them |
+| `meeting_limit` | empty | Only the first N race weekends (small test runs, backfill) |
+
+**Schedule:** every Monday 07:00 UTC, one hour after the local flow (the OpenF1 rate limit is per process and the concurrency limit per flow). The scheduled run uses `season` = 2024, the season the marts were checked with. For a live run of the current season, change the `inputs` of the trigger `monday_morning` to `season: "{{ trigger.date | date('yyyy') }}"` and run `docker compose restart kestra`. If Kestra was down at 07:00, it starts the missed run when it comes back up (seen once on 2026-12-10). **Concurrency:** one run at a time, a second one waits in the queue. **Retries:** `ingest_cloud` is tried up to 3 times with exponential backoff (30 s, then 60 s); `dbt_build` is not retried, because a failing test fails the same way again. **Rerun:** safe. A session with a marker is skipped (or overwritten whole with `mode` = `full`), and `dbt build` replaces every mart.
+
+**When the flow fails:** a failed ingestion (after 3 attempts), a model that does not build, or a test with severity error makes the flow `FAILED`. The five known warnings of 2024 do not ([Data quality tests](#data-quality-tests)).
+
+#### How the key reaches the containers
+
+Kestra starts the task containers through the host's Docker socket, so the left side of a volume is a path **on the host**, resolved by the Docker daemon, not inside the Kestra container. The key is therefore never mounted into Kestra; Kestra only passes the path on.
+
+- `GCP_KEY_FILE` in `.env` must be the **absolute** host path of the key (no `~`, no `$HOME`; neither compose nor the flow expands them). `docker-compose.yml` passes it to Kestra as `ENV_GCP_KEY_FILE`, together with `GCP_PROJECT_ID` and `GCS_BUCKET_NAME`.
+- Each task mounts it read-only: `"{{ envs.gcp_key_file }}:/run/secrets/gcp-key.json:ro"`, and sets `GOOGLE_APPLICATION_CREDENTIALS=/run/secrets/gcp-key.json`.
+- Kestra allows volume mounts only with `volume-enabled: true` for `io.kestra.plugin.scripts.runner.docker.Docker` (in `KESTRA_CONFIGURATION`, `docker-compose.yml`). Changes to `docker-compose.yml` or `.env` need `docker compose up -d` (a restart does not pick them up).
+- The Docker socket gives Kestra control of the host's Docker, in effect root on the host (see [Orchestration and security](#known-limitations-and-risks)).
+
+#### Run it
+
+**Prerequisites:** the cloud part is set up: [Terraform applied](#apply), the [service account key](#credentials) created, and `GCP_PROJECT_ID`, `GCS_BUCKET_NAME` and `GCP_KEY_FILE` (absolute) set in `.env`. The dbt image needs about 1 GB more disk space.
+
+```bash
+# 1. Build both images and (re)start the stack; Kestra reads the GCP values from .env
+docker compose up -d --build
+
+# 2. After 30 to 60 seconds: one run for 2024 (prints the execution id)
+curl -s -u admin@kestra.local:Kestra_local_dev1 -X POST \
+  http://127.0.0.1:8080/api/v1/main/executions/f1rsa/f1_cloud_pipeline \
+  -F season=2024
+```
+
+Open the run in the UI (Executions, `f1_cloud_pipeline`) or print its state with the id from step 2:
+
+```bash
+curl -s -u admin@kestra.local:Kestra_local_dev1 \
+  http://127.0.0.1:8080/api/v1/main/executions/<execution-id> \
+  | python3 -c "import sys, json; d = json.load(sys.stdin); print(d['state']['current'], [(t['taskId'], t['state']['current']) for t in d['taskRunList']])"
+```
+
+Expected after about 30 seconds, with the season 2024 already in the bucket: `SUCCESS [('ingest_cloud', 'SUCCESS'), ('dbt_build', 'SUCCESS')]`. The log of `ingest_cloud` ends with `0 loaded, 30 already loaded, 0 not ready, 0 failed`, the log of `dbt_build` with `Done. PASS=75 WARN=5 ERROR=0 SKIP=0 NO-OP=0 REUSED=0 TOTAL=80`. On an empty bucket the first run loads the 30 sessions first (a few minutes). A rerun gives the same result.
+
+> **The dbt project is copied into the image.** After every change under `transformation/dbt/` run `docker compose build dbt`, otherwise the flow runs the old models and tests.
+
+#### A failing test makes the flow fail
+
+To show it, add a test that always fails, rebuild the image and run the flow. The test is temporary: never commit it.
+
+```bash
+# 1. A singular test that returns one row, so it fails (severity error)
+printf "select session_key from {{ ref('stg_openf1__sessions') }} limit 1\n" > transformation/dbt/tests/demo_fail.sql
+docker compose build dbt
+curl -s -u admin@kestra.local:Kestra_local_dev1 -X POST \
+  http://127.0.0.1:8080/api/v1/main/executions/f1rsa/f1_cloud_pipeline -F season=2024
+```
+
+Expected: `FAILED [('ingest_cloud', 'SUCCESS'), ('dbt_build', 'FAILED')]`; the log of `dbt_build` shows `FAIL 1 demo_fail` and `Done. PASS=38 WARN=1 ERROR=1 SKIP=41 ... TOTAL=81`. Because the test is on a staging view, dbt skips every model and test downstream of it, and those marts keep the content of the last green run.
+
+```bash
+# 2. Remove the test, rebuild, run again: green
+rm transformation/dbt/tests/demo_fail.sql
+docker compose build dbt
+curl -s -u admin@kestra.local:Kestra_local_dev1 -X POST \
+  http://127.0.0.1:8080/api/v1/main/executions/f1rsa/f1_cloud_pipeline -F season=2024
+```
+
+Expected: `SUCCESS`, `PASS=75 WARN=5 ERROR=0`. `git status` must not show `demo_fail.sql` afterwards.
+
+A failing ingestion stops the flow before dbt: with `season` = 1999 (no OpenF1 data), `ingest_cloud` fails after 3 attempts (about 1.5 minutes), `dbt_build` is never started and the run is `FAILED`.
+
 ---
 
 ## Troubleshooting
@@ -872,7 +967,7 @@ For the host tests use the new port: `POSTGRES_PORT=5433 POSTGRES_HOST=localhost
 
 ### The container name is already in use — *reproduced*
 
-Symptom: `Conflict. The container name "/f1_postgres" is already in use by container ...`. The containers have fixed names (`f1_postgres`, `f1_kestra`, ...), so only one copy of the stack can run on a host, for example not a second clone next to the first. Run `docker compose down` in the other copy, or `docker rm -f f1_postgres f1_kestra_postgres f1_kestra f1_ingestion`.
+Symptom: `Conflict. The container name "/f1_postgres" is already in use by container ...`. The containers have fixed names (`f1_postgres`, `f1_kestra`, ...), so only one copy of the stack can run on a host, for example not a second clone next to the first. Run `docker compose down` in the other copy, or `docker rm -f f1_postgres f1_kestra_postgres f1_kestra f1_ingestion f1_dbt`.
 
 ### Docker is not running, the disk is full, or the Docker socket is not reachable
 
@@ -902,13 +997,13 @@ Symptom: `relation "raw.jolpica_results" does not exist` or a missing table in t
 
 ### The flow is not in Kestra, or an edit does not show up
 
-Flows are read from `flows/` at startup only. After editing `flows/f1_weekly_ingestion.yml` run `docker compose restart kestra`. If the flow still does not show up (or keeps its old revision), the YAML was rejected: `docker compose logs kestra | grep -A3 "Unable to create flow"` prints the reason (Kestra 2.x spells for example `maxAttempts` and the input type `BOOL`).
+Flows are read from `flows/` at startup only. After editing a file in `flows/` run `docker compose restart kestra`. If the flow still does not show up (or keeps its old revision), the YAML was rejected: `docker compose logs kestra | grep -A3 "Unable to create flow"` prints the reason (Kestra 2.x spells for example `maxAttempts` and the input type `BOOL`).
 
 ### Start from scratch
 
 ```bash
 docker compose down -v          # containers, network and all volumes (F1 data and Kestra history)
-docker image rm f1-ingestion:local   # optional: also the locally built image
+docker image rm f1-ingestion:local f1-dbt:local   # optional: also the locally built images
 docker compose up -d --build
 ```
 
@@ -947,10 +1042,10 @@ docker compose up -d --build
 | 4–5 | Midterm prep | Ingestion scripts · PostgreSQL schema · Docker Compose · Kestra flow | done (M1 to M7) |
 | 6 | Midterm submission | Code freeze · Architecture v0.2 · README verification | done (M8), submission 22.10. |
 | 7 | Midterm defence | Q&A | 29.10. |
-| 8–10 | Cloud build | Terraform · GCS upload · BigQuery schema | planned |
-| 11–12 | Transformation | dbt models · DQ checks · partitioning decisions | planned |
-| 13 | Final submission | Full pipeline test · documentation · known limitations | planned |
-| 14 | Final defence | Q&A | planned |
+| 8–10 | Cloud build | Terraform · GCS upload · BigQuery schema | done (F1 to F3) |
+| 11–12 | Transformation | dbt models · DQ checks · partitioning decisions | done (F4, F5) |
+| 13 | Final submission | End-to-end orchestration · full pipeline test · documentation · known limitations | F6 done; F7 (final architecture, clean-clone test) open; submission 10.12., 20:00 |
+| 14 | Final defence | Q&A | 17.12. |
 
 ---
 
@@ -983,9 +1078,11 @@ The details and the reasons are in the "Known limits" of each entry in [docs/dec
 - The four points above describe the local view. For the cloud marts (details in [decisions.md](docs/decisions.md), F4): OpenF1 only, so there is no Jolpica data, no id mapping and no undercut mart; sessions whose load has not finished are visible; pit lane times include red flag waiting time; `mart_stint_degradation` is not fuel-corrected (use `slow_laps = 0`).
 
 **Orchestration and security**
-- Kestra starts the ingestion containers through `/var/run/docker.sock`. A root process with that socket controls the host's Docker, which is in effect root on the host. Mitigations: the UI and the database ports are bound to `127.0.0.1`, the UI needs a login, and only `flows/` is mounted (read-only). Not done: a socket proxy, rootless Docker.
+- Kestra starts the ingestion containers through `/var/run/docker.sock`. A root process with that socket controls the host's Docker, which is in effect root on the host. Mitigations: the UI and the database ports are bound to `127.0.0.1`, the UI needs a login, and only `flows/` is mounted (read-only). Not done: a socket proxy, rootless Docker. Volume mounts of flow tasks are enabled (`volume-enabled`) for the key of the cloud flow.
 - The passwords in `.env.example` (database and Kestra login) are known local-development values and must not be used anywhere else.
 - The schedule starts every Monday 06:00 UTC with the year of that day as season, so a race weekend of the old season that finishes after the last Monday of December is picked up only by a manual run with that season. There is no alerting on failure; the failed run is visible in the Kestra UI.
+- Cloud flow (details in [decisions.md](docs/decisions.md), F6): a test that fails skips every model downstream, and those marts keep the content of the last green run; a test that fails on a mart comes after that mart was already replaced, so a red run does not mean "marts unchanged". One failed session fails the ingestion after its retries, and the marts are not refreshed in that run. The dbt project is copied into the image, so every change under `transformation/dbt/` needs `docker compose build dbt`. Without GCP configuration the stack starts and the local flow works, but the Monday run of the cloud flow fails. The scheduled run loads 2024 only; the season 2026 was never loaded or tested. Not verified: `session_key` in the cloud flow, whether Kestra repeats all missed schedules or only the last, and a run in a fresh Google Cloud project (F7).
+- The cloud flow mounts the service account key into its task containers from a host path; anyone who can edit a flow can mount other host paths in the same way (the same root-equivalent access as the Docker socket).
 - Flows are read at startup, so an edit needs `docker compose restart kestra`. The Kestra 2.x syntax differs from many online examples (see Troubleshooting). At startup Kestra logs that it "auto-installed" the `plugin-docker` artifact; the image already contains the plugin and the flow ran with that one, but we did not explain the message. Python logs go to stderr, so Kestra shows the CLI's INFO lines with level ERROR. Kestra also lists its own `tutorial` example flows.
 
 **Environment and scope**

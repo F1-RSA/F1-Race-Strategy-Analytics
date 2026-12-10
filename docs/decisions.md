@@ -131,3 +131,62 @@ One entry per work package. Purpose: explain every design choice without notes
 - **Alternatives:** *Partition by `session_key`* (integer range): would show a saving already with one season, but partitions of about 200 KB are far below what BigQuery recommends and the number of partitions is limited. *Partition by the date of `lap_started_at`:* NULL for some laps (21 in 2024), and the analysis does not filter by date. *No partitioning:* equally fast today; chosen against because the table grows by season and the issue asks for the design and its measurement. *`dbt_utils` / `dbt_expectations`:* ready-made versions of the three generic tests, but a dependency and `dbt deps` step for a few lines of SQL. *All tests as error:* the known gaps would stop every build. *Filtering outliers in the marts:* hides what the source sends.
 - **Failure and rerun behaviour:** `dbt build` tests each model before its children are built; a failing error test skips them, and they keep the content of the previous run. The failing model itself is already replaced, so a red build must not be read as "marts unchanged". Changing the partitioning makes dbt drop and recreate `fct_laps` (a full rebuild anyway).
 - **Known limits:** *Not run against BigQuery:* the machine used had no GCP access. `dbt parse` passes (80 nodes with the models). The expected result (`PASS=75 WARN=5 ERROR=0`) was derived by checking the rules in Python against the 2024 data downloaded from the OpenF1 API on 2026-12-08 (30 sessions, 29052 laps, 1469 stints, 865 pit records: no duplicate key, no unmapped driver, no value outside the error bounds); the SQL of the tests and the partitioned build have not been executed. *Bytes before and after partitioning* are not measured: run `docs/queries/partitioning_bytes.sh` and record the numbers here. With one season no saving from the season partition is possible, clustering saves little on a table of a few MB, and BigQuery bills at least 10 MB per query. *Bounds* were chosen from 2024 only; another season can need other values. *Freshness* and the F2 markers are not tested.
+
+### F6 · End-to-end orchestration (2026-12-10)
+
+- **Decision:** A second Kestra flow, `f1rsa.f1_cloud_pipeline` (`flows/f1_cloud_pipeline.yml`), runs the cloud pipeline from the API to the marts. The local flow of M7 stays unchanged.
+  - **Tasks, in order:** `ingest_cloud` starts `f1-ingestion:local` with `--target cloud` (F2). `dbt_build` starts `f1-dbt:local` with `dbt build` (F4, F5). The second task starts only if the first succeeded, because the external tables also show sessions without a marker (F4). Both use `io.kestra.plugin.docker.cli.Run` as in M7. Neither uses the compose network, because the cloud path needs no PostgreSQL.
+  - **dbt image:** `transformation/dbt/Dockerfile`, `python:3.11.14-slim-bookworm` (as the ingestion image), with the pinned `dbt-core==1.12.7` and `dbt-bigquery==1.12.4` from `requirements.txt`, about 1 GB. The project and `profiles.yml` are copied to `/dbt`, and `DBT_PROJECT_DIR`/`DBT_PROFILES_DIR` point there, so dbt finds them in whatever working directory Kestra uses. No dbt packages (F5), so no `dbt deps` and no git; `dbt debug` is not used in the container. A compose service `dbt` (idle, like `ingestion`) makes `docker compose up --build` build the image; `.dockerignore` keeps `target/` and `logs/` out.
+  - **Credentials:** the key file of F2 is mounted read-only into each task container: `"{{ envs.gcp_key_file }}:/run/secrets/gcp-key.json:ro"`, with `GOOGLE_APPLICATION_CREDENTIALS` fixed to that path. `docker-compose.yml` passes `GCP_KEY_FILE`, `GCP_PROJECT_ID` and `GCS_BUCKET_NAME` from `.env` to Kestra as `ENV_*` (empty by default, so a stack without GCP still starts). Because Kestra starts containers through the Docker socket, the host's Docker daemon resolves the left side of the volume: it is a **host** path, it must be absolute (no `~`), and the key is never mounted into Kestra. Kestra allows volume mounts of flow tasks only with `volume-enabled: true` in the plugin configuration of `io.kestra.plugin.scripts.runner.docker.Docker` (`KESTRA_CONFIGURATION`). The documented form is the one of the migration guide for 0.17; it works in 2.0.7 (verified below).
+  - **Inputs:** `season` (default 2024), `mode`, `session_key` and `meeting_limit`, with the same command expression as the local flow.
+  - **Retry:** `ingest_cloud` as the local load tasks (exponential, 30 s, at most 5 min, 3 attempts); safe because a session without a marker is loaded again and objects are overwritten whole. `dbt_build` has no retry: a failed test or model fails the same way again, and a retry would only delay the red state.
+  - **Concurrency:** `limit: 1`, `QUEUE`.
+  - **Schedule:** `0 7 * * 1` UTC, one hour after the local flow, because the OpenF1 rate limit is per process and the concurrency limit per flow. The season of the schedule is fixed to 2024 for the submission: the marts and tests were checked on 2024 only, and 2026 has never been loaded. For a live run of the current season the trigger input becomes `season: "{{ trigger.date | date('yyyy') }}"` (one line, as in M7). Missed schedules are left at Kestra's default.
+- **Alternatives:**
+  - *`target = cloud` in the existing flow:* one flow, but its tasks need PostgreSQL, the network and Jolpica, which the cloud path does not; every task would need a `runIf`, and the two pipelines could not have their own schedule and history.
+  - *dbt in the ingestion image:* one image less, but dbt brings many dependencies, which F4 deliberately kept out of the ingestion package.
+  - *The project mounted from the host instead of copied:* no rebuild after a change, but a second host path in the flow (the same socket trap as the key) and a container that depends on the checkout. Rebuilding is one command and is documented.
+  - *Key passed another way:* baked into the image (a secret in an image layer), mounted into Kestra itself (useless: the task containers are started by the host's daemon), or stored base64-encoded as a Kestra secret and written to a file per task (it would sit in Kestra's environment and working files). The mount was planned as the first choice, with the base64 secret as the fallback if it did not work by a fixed time. It worked on the first try.
+  - *`dbt run` then `dbt test`:* tests would come after all models are replaced. `dbt build` tests each model before its children.
+  - *Retry on dbt:* see Decision.
+  - *Season from the trigger date (as in M7):* right for live operation, but the scheduled run would load an untested season into the bucket before the defence.
+  - *Setting `recoverMissedSchedules` explicitly:* not tested, so the default was kept and observed instead.
+  - *A check task that fails early when the GCP variables are empty:* dropped to keep the scope; the run fails anyway, only with a less specific message (with an empty `GCP_KEY_FILE` probably already at the volume definition; not tested).
+- **Failure and rerun behaviour:**
+  - **Failed ingestion:** a failed ingestion (after 3 attempts) ends the flow `FAILED`, and `dbt_build` is never started, so the marts keep the last green build. This is also the case when only one session failed: the CLI exits with 1 after trying the others.
+  - **Failed dbt build:** a model that does not build, or a test with severity error, exits with 1 and fails the flow. A failing test skips every model and test downstream, and those marts keep their previous content. A test on a mart runs after that mart was replaced, so a red run does not mean "marts unchanged" (F5).
+  - **Warnings:** the five known warn-severity tests of 2024 do not fail the flow. 50 pit lane times over 120 s (red flags), 33 laps over 300 s, 100 laps without a time, 47 laps without a stint, 1 driver without a lap.
+  - **Rerun:** safe. Sessions with a marker are skipped (or overwritten whole with `full`), and `dbt build` replaces every mart from the raw zone; the same run twice gives the same counts and `PASS=75 WARN=5 ERROR=0`.
+  - **Missed schedule:** a run missed while Kestra was down is started when it comes back.
+  - **Without GCP configuration:** the stack starts and the local flow works, and the scheduled cloud run fails every Monday (visible in the UI, no alerting).
+- **Known limits:**
+  - The dbt image contains the project, so every change under `transformation/dbt/` needs `docker compose build dbt`; otherwise the flow runs the old models and tests.
+  - The Docker socket is in effect root on the host (M7). Enabling volume mounts adds no new right (the socket could already start any container with any mount), but it means that anyone who can create or edit a flow can mount host paths.
+  - Changes to `.env` or `docker-compose.yml` need `docker compose up -d`; a restart of Kestra does not pick them up.
+  - dbt's INFO lines appear with level ERROR in Kestra (stderr), as the CLI's do.
+  - **Not verified:**
+    - `session_key` in the cloud flow (same expression as `meeting_limit`, which was run, and as the local flow, where it was run in M7).
+    - Whether Kestra starts all missed schedules or only the last (only one slot was missed in the test).
+    - A run on an empty bucket or in a fresh Google Cloud project (that is the F7 clean-clone test).
+    - The season 2026.
+    - Linux and Windows.
+    - The error message when `GCP_KEY_FILE` is a wrong path.
+  - **Kestra history:** on 2026-12-10 the Kestra volumes did not exist and were created new, so the history of the M7 runs is no longer in the UI. The decision entries are the record of those runs.
+- **Verification (2026-12-10, macOS, Docker Desktop, Kestra 2.0.7, project `f1-rsa`, season 2024 in the bucket):**
+
+  | Check | Execution | Result |
+  |-------|-----------|--------|
+  | Key mount, ingestion only | `4wtSMIJ6M10BxurnFULjw3` | `SUCCESS`, `0 loaded, 30 already loaded` (the marker listing needs the key) |
+  | dbt in the container, before the flow (`docker compose run`) | – | `PASS=75 WARN=5 ERROR=0 SKIP=0 TOTAL=80`, the same as on the host |
+  | Ingestion and dbt in the flow | `1YdNCSPayNhEP9W9bOn1Aa` | `SUCCESS`, `PASS=75 WARN=5 ERROR=0` |
+  | Temporary failing test `demo_fail.sql` | `5Dey0QxMz1I5pMs3DM0tFG` | `FAILED` in 19.7 s: `ingest_cloud` `SUCCESS`, `dbt_build` `FAILED` after 1 attempt, `PASS=38 WARN=1 ERROR=1 SKIP=41 TOTAL=81` |
+  | Test removed, image rebuilt | `53abz6gxDoojDHROlxCVxm` | `SUCCESS`, `PASS=75 WARN=5 ERROR=0` |
+  | Failing ingestion, `season` = 1999 | `3RBuKrcMOXFnuCUfK2FPov` | `FAILED` after 1 min 35 s: `ingest_cloud` 3 attempts, `dbt_build` not started |
+  | Schedule (cron set to 09:36 for the test) | `3d0WsSBg6jsS3UU55jlx5B` | started by trigger `monday_morning` at 09:36:00 UTC, `SUCCESS` |
+  | Missed schedule (Kestra stopped 09:42 to 09:45, slot 09:44) | `5tHUNOX4o0glVoRNcMNyea` | started at 09:45:22 with trigger date 09:44:00, `SUCCESS` |
+  | Stack with empty `GCP_*` variables | `55folIncFFOzK9iXSexICY` (local flow) | all services up; local flow `SUCCESS` (`1 loaded`, transform OK) |
+  | Input `meeting_limit` = 1 | `U1mtlvae3bHlWKGxbBWla` | `SUCCESS`, `0 loaded, 1 already loaded`, `PASS=75 WARN=5 ERROR=0` |
+
+  | README section "Cloud pipeline" run literally from a new shell | `12gCqVKIwDOXDC6rD584ni`, `4dKdwAVxDX3YRmyH5xBsUd`, `15R4VocrZtB2HfSKtJmmj1` | as documented: `SUCCESS`; with `demo_fail.sql` `FAILED` (`ingest_cloud` `SUCCESS`, `dbt_build` `FAILED`); after removing it and rebuilding `SUCCESS` |
+
+  The test cron and `demo_fail.sql` were removed before the commit. These runs also execute the F5 tests and the partitioned `fct_laps` against BigQuery for the first time: the result is the `PASS=75 WARN=5 ERROR=0` that F5 had derived without a run.

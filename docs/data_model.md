@@ -1,4 +1,6 @@
-# Data model (local PostgreSQL)
+# Data model
+
+Local PostgreSQL (midterm), then the cloud raw zone and the BigQuery layers (final).
 
 The schema is created by the scripts in `db/init/` on the first start with an empty
 volume (`01_schemas.sql`, `02_raw_tables.sql`, `03_meta.sql`, `04_raw_jolpica.sql`). Postgres
@@ -176,4 +178,12 @@ They hold no data; every query reads the objects in the bucket.
 columns are the record's fields with their JSON types (schemas in `terraform/schemas/`).
 Timestamps stay strings. `session_key` inside the record and the `segments_sector_*` arrays are
 not read. BigQuery does not enforce the keys: a duplicate in an API response would appear twice,
-and staging (F4) has to test uniqueness.
+and the dbt tests on the staging views check uniqueness (F5).
+
+## BigQuery staging and marts (`f1_staging`, `f1_marts`)
+
+Built by dbt (`transformation/dbt/`): typed views in `f1_staging`, one per raw table, and tables in
+`f1_marts` (`dim_sessions`, `dim_drivers`, `dim_circuits`, `fct_stints`, `fct_pit_stops`, `fct_laps`,
+`mart_stint_degradation`). Grain and key of every mart are in the README (Data model), every column
+in `transformation/dbt/models/marts/schema.yml`, the tests in the README (Data quality tests).
+In the cloud pipeline they are rebuilt by the Kestra flow `f1_cloud_pipeline` after each ingestion (F6).
