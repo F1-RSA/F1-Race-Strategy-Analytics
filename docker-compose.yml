@@ -124,6 +124,19 @@ services:
     networks:
       - f1_network
 
+  dbt:
+    build: ./transformation/dbt
+    # Fixed name: Kestra starts containers from this image (flows/f1_cloud_pipeline.yml).
+    image: f1-dbt:local
+    container_name: f1_dbt
+    restart: unless-stopped
+    environment:
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+      # Fixed path inside the container; the key file is mounted per run, as for ingestion.
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp-key.json
+    networks:
+      - f1_network
+
 volumes:
   pgdata:
   kestra_pgdata:

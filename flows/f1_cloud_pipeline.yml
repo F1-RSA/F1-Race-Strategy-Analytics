@@ -2,8 +2,10 @@ id: f1_cloud_pipeline
 namespace: f1rsa
 
 description: |
-  Cloud pipeline: OpenF1 sessions into the GCS raw zone (--target cloud).
-  Reruns are safe: a session with a marker in the bucket is skipped, and objects are overwritten whole.
+  Cloud pipeline: OpenF1 sessions into the GCS raw zone (--target cloud), then dbt build (models and
+  tests) into BigQuery. A failed load, model or test fails the flow.
+  Reruns are safe: a session with a marker in the bucket is skipped, objects are overwritten whole,
+  and dbt replaces every mart.
 
 inputs:
   - id: season
@@ -44,3 +46,20 @@ tasks:
       - "{{ inputs.mode }}"
       - --target
       - cloud
+
+  # Only after the ingestion: the external tables also show sessions without a marker (F4), so dbt
+  # must not run on a load that failed. Tasks run in order; a failed ingestion stops the flow here.
+  # A failed model or error-severity test exits non-zero and fails the flow; warn-severity tests do not.
+  - id: dbt_build
+    type: io.kestra.plugin.docker.cli.Run
+    # Built by docker compose (transformation/dbt/Dockerfile), project and profile inside the image.
+    containerImage: f1-dbt:local
+    pullPolicy: NEVER
+    env:
+      GCP_PROJECT_ID: "{{ envs.gcp_project_id }}"
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/gcp-key.json
+    volumes:
+      - "{{ envs.gcp_key_file }}:/run/secrets/gcp-key.json:ro"
+    commands:
+      - dbt
+      - build
